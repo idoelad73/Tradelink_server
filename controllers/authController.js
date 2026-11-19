@@ -109,11 +109,17 @@ export async function registerTrade(req, res, next) {
       fullName, email, password, phone, address,
       city, state, zip,
       professionality, locationConsent, latitude, longitude,
-      hourlyRate, termsVersion,
+      hourlyRate, termsVersion, employmentType,
     } = req.body;
 
     const pw = validatePassword(password);
     if (!pw.ok) return res.status(400).json({ message: pw.message });
+
+    // Optional: 'self_employed' | 'subcontractor' — empty means not specified
+    const EMPLOYMENT_TYPES = ['self_employed', 'subcontractor'];
+    if (employmentType && !EMPLOYMENT_TYPES.includes(employmentType)) {
+      return res.status(400).json({ message: 'Employment type must be "self_employed" or "subcontractor".' });
+    }
 
     if (await emailInUse(email)) {
       return res.status(409).json({ message: 'Email already registered' });
@@ -298,6 +304,7 @@ export async function registerTrade(req, res, next) {
     const user = await TradePro.create({
       fullName, email, password, phone, address,
       professionality,
+      employmentType: employmentType || null,
       hourlyRate: hourlyRate ? parseFloat(hourlyRate) : null,
       photo, licenseDoc, insuranceDoc, cv,
       locationConsent: consent,

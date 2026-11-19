@@ -36,3 +36,33 @@ export async function geocodeAddress(address) {
   }
   return null;
 }
+
+/**
+ * Geocode a US ZIP code (optionally with a city) — used for project locations,
+ * which are entered as ZIP + optional city instead of a street address.
+ * Uses Nominatim's structured search restricted to the US, so a ZIP like
+ * "11201" can't resolve to a postcode in another country. If the city doesn't
+ * match the ZIP, retries with the ZIP alone. Returns { lat, lng } or null.
+ */
+async function tryStructured(params) {
+  try {
+    const qs  = new URLSearchParams({ ...params, countrycodes: 'us', format: 'json', limit: '1' });
+    const res = await fetch(`https://nominatim.openstreetmap.org/search?${qs}`, {
+      headers: { 'User-Agent': 'TradeLink/1.0 contact@tradelink.app' },
+    });
+    const data = await res.json();
+    if (Array.isArray(data) && data.length) {
+      return { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
+    }
+  } catch { /* network error — fall through */ }
+  return null;
+}
+
+export async function geocodeZip(zip, city = '') {
+  const postalcode = String(zip).slice(0, 5);   // ZIP+4 → 5-digit ZIP
+  if (city) {
+    const withCity = await tryStructured({ postalcode, city });
+    if (withCity) return withCity;
+  }
+  return tryStructured({ postalcode });
+}

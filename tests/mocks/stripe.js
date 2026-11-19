@@ -19,6 +19,7 @@ export const stripeMock = {
     create:   vi.fn(),
     retrieve: vi.fn(),
     capture:  vi.fn(),
+    cancel:   vi.fn(),
   },
   accountLinks: {
     create: vi.fn(),
@@ -71,6 +72,11 @@ export function resetStripeMock() {
     id:            'pi_test_deposit',
     status:        'succeeded',
     latest_charge: 'ch_test_deposit',
+  });
+
+  stripeMock.paymentIntents.cancel.mockReset().mockResolvedValue({
+    id:     'pi_test_deposit',
+    status: 'canceled',
   });
 
   // No default event — a webhook test must state which one it is sending.

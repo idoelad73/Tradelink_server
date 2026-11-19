@@ -50,7 +50,11 @@ const siteSchema = new Schema(
     },
     name:    { type: String, required: true, trim: true },
     type:    { type: String, enum: ['residential', 'commercial'], required: true },
+    // Display address — "City, ZIP" or "ZIP" for projects entered by ZIP code
+    // (see utils/siteLocation.js); older projects may hold a full street address.
     address: { type: String, required: true, trim: true },
+    zip:     { type: String, trim: true, default: '' },   // US ZIP, required for new projects
+    city:    { type: String, trim: true, default: '' },   // optional
 
     // Trades needed at this site — each entry tracks name + whether a pro is assigned
     tradesNeeded: {

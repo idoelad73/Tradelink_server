@@ -7,6 +7,7 @@ import Receipt       from '../models/Receipt.js';
 import { protect, adminOnly } from '../middleware/auth.js';
 import { geocodeAddress } from '../utils/geocode.js';
 import { getAllTradeRates } from '../utils/tradeRates.js';
+import { siteLocationLabel } from '../utils/siteLocation.js';
 
 import authRoutes       from './auth.js';
 import contractorRoutes from './contractor.js';
@@ -94,11 +95,16 @@ router.get('/sites', async (req, res, next) => {
     const filter = {};
     if (req.query.active === '1')    filter.status = 'active';
     if (req.query.withPhoto === '1') filter.photo  = { $nin: [null, ''] };
-    const sites = await Site.find(filter)
-      .select('name address type photo status createdAt tradesNeeded.name tradesNeeded.assigned tradesNeeded.requiredDate tradesNeeded.workers_no')
+    const raw = await Site.find(filter)
+      .select('name address zip city type photo status createdAt tradesNeeded.name tradesNeeded.assigned tradesNeeded.requiredDate tradesNeeded.workers_no')
       .sort({ createdAt: -1 })
       .limit(publicLimit(req.query.limit))
       .lean();
+    // Anonymous callers never see a project's name or street address — only "City · ZIP"
+    const sites = raw.map(({ name, address, zip, city, ...rest }) => ({
+      ...rest,
+      name: siteLocationLabel({ name, address, zip, city, type: rest.type }),
+    }));
     res.json({ sites });
   } catch (err) {
     next(err);

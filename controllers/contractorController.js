@@ -55,7 +55,10 @@ import Message from '../models/Message.js';
 import WorkHoursOrder from '../models/WorkHoursOrder.js';
 import Receipt from '../models/Receipt.js';
 import { uploadPhoto } from '../utils/cloudinary.js';
-import { geocodeAddress } from '../utils/geocode.js';
+import { geocodeAddress, geocodeZip } from '../utils/geocode.js';
+import { resolveSiteLocation } from '../utils/siteLocation.js';
+import { getSiteOpenItems, releaseSiteOpenItems, notifyTradeProsProjectCancelled } from '../utils/siteOpenItems.js';
+import { siteLocationLabel } from '../utils/siteLocation.js';
 import { getWorkersCommitted } from '../utils/workerSlots.js';
 import { trySyncRateExplanations, tryDeleteRateExplanationsForSite } from '../utils/rateExplanations.js';
 import { RATE_EXPLANATION_TYPE } from '../models/Message.js';
@@ -107,7 +110,11 @@ export async function updateMe(req, res, next) {
 // Creates site, stores full details, and pushes ref onto contractor.sites
 export async function createSite(req, res, next) {
   try {
-    const { name, type, address, tradesNeeded, notes } = req.body;
+    const { name, type, tradesNeeded, notes } = req.body;
+
+    // Location: ZIP (required) + optional city — see utils/siteLocation.js
+    const loc = await resolveSiteLocation(req.body, { required: true });
+    if (loc.error) return res.status(400).json({ message: loc.error });
 
     let photo;
     if (req.file) {
@@ -117,21 +124,14 @@ export async function createSite(req, res, next) {
 
     const tradesArr = tradesNeeded ? normalizeTrades(tradesNeeded) : [];
 
-    // Geocode address → GeoJSON coordinates (best-effort; falls back to [0,0])
-    const coords = await geocodeAddress(address);
-    const location = {
-      type: 'Point',
-      coordinates: coords ? [parseFloat(coords.lng), parseFloat(coords.lat)] : [0.0, 0.0],
-    };
-
     // Create the site document
     const site = await Site.create({
       contractor: req.userId,
-      name, type, address,
+      name, type,
+      ...loc.fields,
       tradesNeeded: tradesArr,
       notes: notes || '',
       photo,
-      location,
     });
 
     // Maintain bidirectional reference on contractor
@@ -197,23 +197,25 @@ export async function getSite(req, res, next) {
 // PATCH /api/contractor/sites/:id
 export async function updateSite(req, res, next) {
   try {
-    const { name, type, address, tradesNeeded, notes, status } = req.body;
+    const { name, type, tradesNeeded, notes, status } = req.body;
     const updates = {};
     if (name         !== undefined) updates.name    = name;
     if (type         !== undefined) updates.type    = type;
-    if (address      !== undefined) updates.address = address;
     if (notes        !== undefined) updates.notes   = notes;
     if (status       !== undefined) updates.status  = status;
     if (tradesNeeded !== undefined) updates.tradesNeeded = normalizeTrades(tradesNeeded);
 
-    // Address changed — re-geocode so location.coordinates doesn't go stale
-    if (address !== undefined) {
-      const coords = await geocodeAddress(address);
-      updates.location = {
-        type: 'Point',
-        coordinates: coords ? [parseFloat(coords.lng), parseFloat(coords.lat)] : [0.0, 0.0],
-      };
+    // ZIP / city / address changed — re-geocode so location.coordinates doesn't go stale.
+    // A ZIP/city-only edit keeps the stored street address, so the exact
+    // street-level point is kept rather than replaced by the ZIP centre.
+    let locInput = req.body;
+    if ((req.body.zip !== undefined || req.body.city !== undefined) && !req.body.address) {
+      const current = await Site.findOne({ _id: req.params.id, contractor: req.userId }).select('address').lean();
+      if (current?.address) locInput = { ...req.body, address: current.address };
     }
+    const loc = await resolveSiteLocation(locInput, { required: false });
+    if (loc.error) return res.status(400).json({ message: loc.error });
+    if (loc.fields) Object.assign(updates, loc.fields);
 
     if (req.file) {
       const result = await uploadPhoto(req.file.buffer, 'tradelink/sites');
@@ -268,8 +270,48 @@ export async function deleteRateComment(req, res, next) {
 }
 
 // DELETE /api/contractor/sites/:id
+// GET /api/contractor/sites/:id/open-items
+// What is still open on a project (bookings, deposit holds, unpaid work) —
+// shown to the contractor before deleting it. See utils/siteOpenItems.js.
+export async function getSiteOpenItemsHandler(req, res, next) {
+  try {
+    const site = await Site.findOne({ _id: req.params.id, contractor: req.userId }).select('tradesNeeded').lean();
+    if (!site) return res.status(404).json({ message: 'Site not found' });
+    res.json(await getSiteOpenItems(site));
+  } catch (err) {
+    next(err);
+  }
+}
+
+// DELETE /api/contractor/sites/:id[?force=1]
+// Without force: refuses (409 + the open-items list) when anything is still open.
+// With force: releases deposit holds, removes bookings and open arrangements,
+// then deletes — unless a trade pro is still owed money (blocking items).
 export async function deleteSite(req, res, next) {
   try {
+    const existing = await Site.findOne({ _id: req.params.id, contractor: req.userId }).select('tradesNeeded address zip city type').lean();
+    if (!existing) return res.status(404).json({ message: 'Site not found' });
+
+    const open = await getSiteOpenItems(existing);
+    if (open.blocking) {
+      return res.status(409).json({
+        message: 'A trade professional is still owed money on this project — approve or reject their hours and settle payments first.',
+        ...open,
+      });
+    }
+    if (open.items.length && req.query.force !== '1') {
+      return res.status(409).json({ message: 'This project still has open items.', ...open });
+    }
+
+    if (open.items.length) {
+      try {
+        await releaseSiteOpenItems(existing._id);
+      } catch (err) {
+        if (err.statusCode === 409) return res.status(409).json({ message: err.message, ...open });
+        throw err;
+      }
+    }
+
     const site = await Site.findOneAndDelete({ _id: req.params.id, contractor: req.userId });
     if (!site) return res.status(404).json({ message: 'Site not found' });
 
@@ -277,7 +319,16 @@ export async function deleteSite(req, res, next) {
     await Contractor.findByIdAndUpdate(req.userId, { $pull: { sites: site._id } });
     await tryDeleteRateExplanationsForSite(site._id);
 
-    res.json({ message: 'Site deleted' });
+    // Tell the affected trade pros — after the delete, never blocking it
+    if (open.items.length) {
+      const contractor = await Contractor.findById(req.userId).select('companyName').lean();
+      await notifyTradeProsProjectCancelled(open.items, {
+        contractorName: contractor?.companyName,
+        siteLabel:      siteLocationLabel(existing),
+      });
+    }
+
+    res.json({ message: 'Site deleted', released: open.items.length });
   } catch (err) {
     next(err);
   }
@@ -1328,7 +1379,7 @@ export async function findTrades(req, res, next) {
 
     // Site was created before geocoding was added — geocode now and persist
     if (lng === 0 && lat === 0) {
-      const coords = await geocodeAddress(site.address);
+      const coords = site.zip ? await geocodeZip(site.zip, site.city) : await geocodeAddress(site.address);
       if (!coords) {
         return res.status(422).json({ message: 'Site location could not be determined from its address.' });
       }

@@ -4,17 +4,16 @@
 // registration required nothing at all).
 //
 // Policy (per product decision):
-//   • exactly 8 characters
+//   • at least 8 characters
 //   • at least one uppercase letter   A–Z
 //   • at least one lowercase letter   a–z
 //   • at least one symbol             e.g. ! # $ % (any non-alphanumeric)
 //
-// NOTE: "exactly 8" is intentionally fixed-length per request. A *minimum* of 8
-// would be stronger (longer passwords add entropy); to switch, change the first
-// rule's test to `p.length >= 8` and its label to "be at least 8 characters".
+// The client mirrors these rules in client/src/utils/passwordPolicy.js for the
+// live checklist — keep the two in step.
 
 const RULES = [
-  { test: (p) => p.length === 8,         label: 'be exactly 8 characters long' },
+  { test: (p) => p.length >= 8,          label: 'be at least 8 characters long' },
   { test: (p) => /[A-Z]/.test(p),        label: 'include at least one uppercase letter (A–Z)' },
   { test: (p) => /[a-z]/.test(p),        label: 'include at least one lowercase letter (a–z)' },
   { test: (p) => /[^A-Za-z0-9]/.test(p), label: 'include at least one symbol (e.g. ! # $ %)' },
@@ -25,7 +24,7 @@ const RULES = [
  * can be shown up front (and matched against the 400 message on failure).
  */
 export const PASSWORD_POLICY_TEXT =
-  'Password must be exactly 8 characters and include an uppercase letter, a lowercase letter, and a symbol (e.g. ! # $).';
+  'Password must be at least 8 characters and include an uppercase letter, a lowercase letter, and a symbol (e.g. ! # $).';
 
 /** The rules as data, for a UI that wants to render a live checklist. */
 export const PASSWORD_RULES = RULES.map((r) => r.label);

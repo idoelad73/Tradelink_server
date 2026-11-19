@@ -45,13 +45,14 @@ describe('public GET /api/sites — no private slot data to anonymous callers', 
     }
   });
 
-  it('still returns the site-level showcase fields', async () => {
+  it('still returns the site-level showcase fields — "City · ZIP" instead of name/address', async () => {
     const c = await createContractor();
-    await Site.create({ contractor: c._id, name: 'Tower', type: 'residential', address: '9 Elm', tradesNeeded: [slot('Plumber')] });
+    await Site.create({ contractor: c._id, name: 'Tower', type: 'residential', address: '9 Elm St, Brooklyn, NY 11201', zip: '11201', city: 'Brooklyn', tradesNeeded: [slot('Plumber')] });
 
     const res = await request(app).get('/api/sites').expect(200);
     const s = res.body.sites[0];
-    expect(s).toMatchObject({ name: 'Tower', type: 'residential', address: '9 Elm' });
+    expect(s).toMatchObject({ name: 'Brooklyn · 11201', type: 'residential' });
+    expect(s).not.toHaveProperty('address');
     expect(s).not.toHaveProperty('contractor');
   });
 });
@@ -83,7 +84,7 @@ describe('rate explanation mirror — concurrent edits', () => {
   it('a concurrent PATCH and PUT converge to the final site state', async () => {
     const c = await createContractor();
     const created = await request(app).post('/api/contractor/sites').set(asContractor(c))
-      .send({ name: 'T', type: 'commercial', address: 'x', tradesNeeded: [slot('Painter'), slot('Plumber')] })
+      .send({ name: 'T', type: 'commercial', address: 'x', zip: '10001', tradesNeeded: [slot('Painter'), slot('Plumber')] })
       .expect(201);
     const id = created.body.site._id;
 
@@ -122,7 +123,7 @@ describe('rate explanation mirror — concurrent edits', () => {
 // ── #3 — one slot per trade name ─────────────────────────────────────────────
 const newSite = (c, tradesNeeded) =>
   request(app).post('/api/contractor/sites').set(asContractor(c))
-    .send({ name: 'T', type: 'commercial', address: 'x', tradesNeeded });
+    .send({ name: 'T', type: 'commercial', address: 'x', zip: '10001', tradesNeeded });
 
 describe('#3 — duplicate trade names on one project are rejected', () => {
   it('POST with two slots of the same trade → 400, nothing created', async () => {

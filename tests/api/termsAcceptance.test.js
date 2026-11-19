@@ -13,7 +13,7 @@ import TradePro from '../../models/TradePro.js';
 const contractorBody = (over = {}) => ({
   companyName: 'Smith Construction LLC',
   email:       `c${Date.now()}${Math.random().toString(36).slice(2)}@test.local`,
-  password:    'Abcdefg!',   // policy-compliant: exactly 8, upper+lower+symbol
+  password:    'Abcdefg!',   // policy-compliant: 8+ chars, upper+lower+symbol
   phone:       '5550100',
   address:     '1 Main St, New York, NY',
   expertise:   JSON.stringify(['Residential Construction']),

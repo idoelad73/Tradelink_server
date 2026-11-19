@@ -11,6 +11,8 @@ const tradeProSchema = new Schema(
     phone:           { type: String, required: true },
     address:         { type: String, required: true },
     professionality: { type: String, required: true },
+    // How the pro works — optional, chosen at registration
+    employmentType:  { type: String, enum: ['self_employed', 'subcontractor', null], default: null },
 
     hourlyRate:   { type: Number, default: null }, // $/hr — optional
 

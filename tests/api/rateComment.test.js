@@ -30,7 +30,7 @@ describe('rateComment — contractor write path', () => {
       .set(asContractor(contractor))
       .field('name',    'Rate Comment Tower')
       .field('type',    'commercial')
-      .field('address', '5 Main St, New York, NY')
+      .field('address', '5 Main St, New York, NY 10001')
       .field('tradesNeeded', JSON.stringify([
         trade({ rateComment: 'Priced for 2 coats incl. materials; scaffold is on us.' }),
       ]));
@@ -114,7 +114,7 @@ describe('rateComment — trade read path', () => {
     const tradePro   = await createTradePro({ professionality: 'Painter' });
 
     // findJobs is a $geoNear pipeline: both ends need real coordinates.
-    await createSite(contractor, {
+    const nearby = await createSite(contractor, {
       name:     'Nearby Job',
       location: { type: 'Point', coordinates: [-73.9857, 40.7484] },
       tradesNeeded: [trade({ rateComment: 'Budget covers prep + 2 coats.' })],
@@ -127,7 +127,7 @@ describe('rateComment — trade read path', () => {
       .set(asTrade(tradePro));
 
     expect(res.status).toBe(200);
-    const job = res.body.results.find((r) => r.name === 'Nearby Job');
+    const job = res.body.results.find((r) => String(r._id) === String(nearby._id));
     expect(job).toBeDefined();
     expect(job.tradeEntry.rateComment).toBe('Budget covers prep + 2 coats.');
   });
@@ -144,7 +144,7 @@ describe('rateComment — total_hours_explanations messages', () => {
       .set(asContractor(contractor))
       .field('name',    'Mirror Tower')
       .field('type',    'commercial')
-      .field('address', '1 Main St, New York, NY')
+      .field('address', '1 Main St, New York, NY 10001')
       .field('tradesNeeded', JSON.stringify([trade({ rateComment: 'Two coats.' })]));
     expect(res.status).toBe(201);
 

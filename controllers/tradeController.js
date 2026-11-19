@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { siteLocationLabel } from '../utils/siteLocation.js';
 import TradePro from '../models/TradePro.js';
 import Contractor from '../models/Contractor.js';
 import Message from '../models/Message.js';
@@ -701,7 +702,7 @@ export async function findJobs(req, res, next) {
       { $unwind: { path: '$contractorInfo', preserveNullAndEmptyArrays: true } },
       {
         $project: {
-          name: 1, address: 1, type: 1, photo: 1,
+          name: 1, address: 1, zip: 1, city: 1, type: 1, photo: 1,
           tradesNeeded: 1, distanceMeters: 1,
           'contractorInfo._id': 1,
           'contractorInfo.companyName': 1,
@@ -749,8 +750,9 @@ export async function findJobs(req, res, next) {
       const depositAmount = depositKey ? (depositMap.get(depositKey) ?? null) : null;
       return {
         _id:            site._id,
-        name:           site.name,
-        address:        site.address,
+        // Before booking a trade pro sees only "City · ZIP" — never the
+        // project's name or street address (the name often gives it away)
+        name:           siteLocationLabel(site),
         type:           site.type,
         photo:          site.photo,
         distanceMeters: site.distanceMeters,
