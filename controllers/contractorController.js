@@ -303,9 +303,10 @@ export async function deleteSite(req, res, next) {
       return res.status(409).json({ message: 'This project still has open items.', ...open });
     }
 
+    let refundedCents = 0;
     if (open.items.length) {
       try {
-        await releaseSiteOpenItems(existing._id);
+        ({ refundedCents } = await releaseSiteOpenItems(existing._id));
       } catch (err) {
         if (err.statusCode === 409) return res.status(409).json({ message: err.message, ...open });
         throw err;
@@ -328,7 +329,12 @@ export async function deleteSite(req, res, next) {
       });
     }
 
-    res.json({ message: 'Site deleted', released: open.items.length });
+    res.json({
+      message:  'Site deleted',
+      released: open.items.length,
+      // Unused part of a charged deposit sent back to the contractor's card (0 if none)
+      refundedAmount: refundedCents / 100,
+    });
   } catch (err) {
     next(err);
   }
@@ -1347,7 +1353,7 @@ export async function getTradeBusyDays(req, res, next) {
 export async function getTradeProProfile(req, res, next) {
   try {
     const pro = await TradePro.findById(req.params.tradeId).select(
-      'fullName professionality photo hourlyRate address phone email licenseDoc insuranceDoc cv avgGrade gradeCount workingHours portfolioPhotos createdAt'
+      'fullName professionality employmentType photo hourlyRate address phone email licenseDoc insuranceDoc cv avgGrade gradeCount workingHours portfolioPhotos createdAt'
     );
     if (!pro) return res.status(404).json({ message: 'Trade professional not found' });
     res.json({ pro });
@@ -1498,6 +1504,7 @@ export async function findTrades(req, res, next) {
           phone:           1,
           address:         1,
           professionality: 1,
+          employmentType:  1,
           photo:           1,
           hourlyRate:      1,
           avgGrade:        1,
@@ -1958,6 +1965,21 @@ export async function updatePaymentApproval(req, res, next) {
             capturedPiId   = pi.id;
             sourceChargeId = pi.latest_charge ?? null;
             console.log(`[updatePaymentApproval] PI already captured — chargeId=${sourceChargeId}, using as source_transaction`);
+          }
+
+          // The deposit is now CHARGED, not merely held — record that on the
+          // deposit record. It used to say 'held' forever, which made a finished,
+          // paid project look like it still had a releasable hold. Own try: a
+          // failed status write must not be reported as a Stripe capture problem.
+          if (capturedPiId) {
+            try {
+              await Message.updateMany(
+                { stripeDepositIntentId: capturedPiId, type: 'payment', status: 'deposited', depositStatus: 'held' },
+                { depositStatus: 'captured' }
+              );
+            } catch (statusErr) {
+              console.error('[updatePaymentApproval] could not mark deposit captured:', statusErr.message);
+            }
           } else {
             console.log(`[updatePaymentApproval] ⚠️ PI status=${pi.status} — cannot capture`);
           }

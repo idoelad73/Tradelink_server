@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcrypt';
 import mongoose from 'mongoose';
-import TradePro from '../models/TradePro.js';
+import TradePro, { EMPLOYMENT_TYPES } from '../models/TradePro.js';
 import Contractor from '../models/Contractor.js';
 import { uploadPhoto, uploadDocument } from '../utils/cloudinary.js';
 import stripe from '../utils/stripe.js';
@@ -116,7 +116,6 @@ export async function registerTrade(req, res, next) {
     if (!pw.ok) return res.status(400).json({ message: pw.message });
 
     // Optional: 'self_employed' | 'subcontractor' — empty means not specified
-    const EMPLOYMENT_TYPES = ['self_employed', 'subcontractor'];
     if (employmentType && !EMPLOYMENT_TYPES.includes(employmentType)) {
       return res.status(400).json({ message: 'Employment type must be "self_employed" or "subcontractor".' });
     }

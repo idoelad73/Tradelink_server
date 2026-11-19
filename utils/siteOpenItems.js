@@ -13,15 +13,80 @@ import { tradeProjectCancelledEmail } from '../email_templates/projectCancelled.
  *     • accepted applications / approvals /
  *       worker offers                          → removed
  *     • deposit holds on the contractor's card → Stripe hold cancelled (money released)
+ *     • the UNUSED part of a charged deposit   → refunded to the contractor's card
  *
  *   blocking: true  → a trade pro is owed money; must be settled first
  *     • hours submitted, awaiting approval
  *     • approved work order not yet paid
  *
  * Paid orders and receipts are history, not open items — they are kept.
+ *
+ * Deposits: approving a trade pro's hours CAPTURES (charges) the whole deposit,
+ * so a charged deposit is the normal state of a finished job, not an anomaly.
+ * What matters is how much of it was used. Stripe is asked for the real state
+ * each time — the status saved on our messages is only a hint (older records
+ * still say "held" long after the charge).
  */
 
 const OPEN_MESSAGE_TYPES = ['application', 'availability', 'approval', 'worker_offer', 'reschedule'];
+const DEPOSIT_LIVE       = ['held', 'captured'];
+// PaymentIntent states that are still only an authorisation and can be cancelled
+const CANCELLABLE        = ['requires_capture', 'requires_payment_method', 'requires_confirmation', 'requires_action'];
+
+const usd = (cents) => `$${(cents / 100).toFixed(2)}`;
+
+const conflict = (message) => Object.assign(new Error(message), { statusCode: 409 });
+
+/**
+ * Real state of one deposit PaymentIntent for a project.
+ *   { state: 'hold' }                                   → authorised, not charged
+ *   { state: 'charged', chargedCents, usedCents,
+ *     refundedCents, unusedCents }                      → captured
+ *   { state: 'none' }                                   → cancelled / nothing live
+ *   { state: 'processing' }                             → Stripe still working on it
+ *
+ * "Used" = the approved work orders that drew on this deposit (order_sum is the
+ * amount taken from the contractor for the job: the trade pro's payout plus the
+ * platform fee), capped at what was charged — anything above the deposit was
+ * charged separately as overage.
+ */
+async function getDepositState(paymentIntentId, siteId) {
+  const pi = await stripe.paymentIntents.retrieve(paymentIntentId, { expand: ['latest_charge'] });
+
+  if (pi.status === 'canceled')            return { state: 'none' };
+  if (CANCELLABLE.includes(pi.status))     return { state: 'hold' };
+  if (pi.status !== 'succeeded')           return { state: 'processing' };
+
+  const chargedCents  = pi.amount_received ?? pi.amount ?? 0;
+  const refundedCents = (pi.latest_charge && typeof pi.latest_charge === 'object'
+    ? pi.latest_charge.amount_refunded : 0) ?? 0;
+
+  const orders = await WorkHoursOrder.find({
+    site_id: siteId, stripePaymentIntentId: paymentIntentId, status: 'approved',
+  }).select('order_sum').lean();
+  const orderCents = Math.round(orders.reduce((s, o) => s + (o.order_sum || 0), 0) * 100);
+  const usedCents  = Math.min(chargedCents, orderCents);
+
+  return {
+    state: 'charged',
+    chargedCents, usedCents, refundedCents,
+    unusedCents: Math.max(0, chargedCents - usedCents - refundedCents),
+  };
+}
+
+// One entry per deposit PaymentIntent on the project. Confirming a deposit
+// stamps the same PaymentIntent on both the worker offer and the deposit
+// record, so messages are grouped — otherwise the deposit shows up twice.
+function depositsByIntent(msgs) {
+  const byIntent = new Map();
+  for (const m of msgs) {
+    if (!m.stripeDepositIntentId || !DEPOSIT_LIVE.includes(m.depositStatus)) continue;
+    const prev = byIntent.get(m.stripeDepositIntentId);
+    // Prefer the deposit record itself — it carries the amount and the trade pro
+    if (!prev || (m.type === 'payment' && prev.type !== 'payment')) byIntent.set(m.stripeDepositIntentId, m);
+  }
+  return byIntent;
+}
 
 export async function getSiteOpenItems(site) {
   const siteId = site._id;
@@ -44,9 +109,14 @@ export async function getSiteOpenItems(site) {
   for (const pro of bookedPros) {
     for (const b of pro.bookings.filter((x) => String(x.siteId) === String(siteId))) {
       const dates = (b.dates?.length ? b.dates : [b.booking_date]).filter(Boolean);
+      // 'order' = the trade pro applied and the contractor has not accepted yet
+      // (it becomes 'booked' on acceptance). Calling that "booked" overstated
+      // what the contractor is about to cancel.
+      const pending = b.status === 'order';
       items.push({
         kind:       'booking',
-        label:      `${who(pro)} is booked`,
+        pending,
+        label:      pending ? `${who(pro)} applied — not confirmed yet` : `${who(pro)} is booked`,
         detail:     dates.join(', '),
         tradeProId: String(pro._id),
         dates,
@@ -62,19 +132,52 @@ export async function getSiteOpenItems(site) {
     }
   }
 
-  for (const m of msgs) {
-    // Deposit hold on the contractor's card
-    if (m.depositStatus === 'held' && m.stripeDepositIntentId) {
+  // Deposits — one item per PaymentIntent, described by its real state at Stripe
+  const deposits = depositsByIntent(msgs);
+  for (const [intentId, m] of deposits) {
+    let dep;
+    try {
+      dep = await getDepositState(intentId, siteId);
+    } catch (err) {
+      // Can't reach Stripe: still show the deposit so it isn't silently dropped.
+      // Deleting will re-check and refuse rather than guess.
+      console.error(`[siteOpenItems] could not check deposit ${intentId}: ${err.message}`);
       items.push({
         kind:     'deposit',
-        tradeProId: m.tradePro?._id ? String(m.tradePro._id) : null,
-        label:    `Deposit held for ${who(m.tradePro, m.tradeName)}`,
-        detail:   m.min_deposit != null ? `$${m.min_deposit}` : '',
+        label:    `Deposit for ${who(m.tradePro, m.tradeName)}`,
+        detail:   'Its status could not be checked right now',
         amount:   m.min_deposit ?? null,
         blocking: false,
       });
       continue;
     }
+
+    if (dep.state === 'hold' || dep.state === 'processing') {
+      items.push({
+        kind:       'deposit',
+        tradeProId: m.tradePro?._id ? String(m.tradePro._id) : null,
+        label:      `Deposit held for ${who(m.tradePro, m.tradeName)}`,
+        detail:     m.min_deposit != null ? `$${m.min_deposit}` : '',
+        amount:     m.min_deposit ?? null,
+        blocking:   false,
+      });
+    } else if (dep.state === 'charged' && dep.unusedCents > 0) {
+      // No tradeProId: this refund is between the contractor and their card —
+      // it is not a "your deposit was released" event for the trade pro.
+      items.push({
+        kind:     'deposit_refund',
+        label:    'Unused deposit will be refunded to your card',
+        detail:   `${usd(dep.unusedCents)} of the ${usd(dep.chargedCents)} charged`,
+        amount:   dep.unusedCents / 100,
+        blocking: false,
+      });
+    }
+    // charged and fully used, or cancelled → history, nothing open
+  }
+
+  for (const m of msgs) {
+    // Deposit-carrying messages were handled above (grouped per PaymentIntent)
+    if (m.stripeDepositIntentId && DEPOSIT_LIVE.includes(m.depositStatus)) continue;
     // Hours submitted by a trade pro, waiting for the contractor
     if (m.type === 'payment' && m.status === 'pending') {
       items.push({ kind: 'payment_request', label: `${who(m.tradePro, m.tradeName)} submitted hours — awaiting your approval`, detail: '', blocking: true });
@@ -107,22 +210,66 @@ export async function getSiteOpenItems(site) {
 
 /**
  * Cleans up a project's non-blocking open items before it is deleted:
- * releases deposit holds, removes bookings from trade pros' schedules and
- * removes the open arrangement messages. Throws if a deposit is no longer
- * just a hold (already charged) — that needs a refund, not a silent delete.
+ * settles each deposit, removes bookings from trade pros' schedules and
+ * removes the open arrangement messages.
+ *
+ * Deposits, by their real state at Stripe (re-checked here, right before any
+ * money moves — never taken from the earlier listing):
+ *   • still a hold          → cancelled; nothing was ever charged
+ *   • charged, part unused  → ONLY the unused part is refunded to the
+ *                             contractor's card. Money already paid out to
+ *                             trade pros for approved work is not touched.
+ *   • charged, fully used   → nothing to do
+ *
+ * Throws a 409 (project is NOT deleted) if Stripe can't be reached or a
+ * cancel/refund fails — better to keep the project than to delete it and leave
+ * the contractor's money stranded.
+ *
+ * @returns {{ refundedCents: number }} total refunded across the project's deposits
  */
 export async function releaseSiteOpenItems(siteId) {
-  const held = await Message.find({ site: siteId, depositStatus: 'held', stripeDepositIntentId: { $ne: null } })
-    .select('stripeDepositIntentId').lean();
+  const msgs = await Message.find({
+    site: siteId, depositStatus: { $in: DEPOSIT_LIVE }, stripeDepositIntentId: { $ne: null },
+  }).select('stripeDepositIntentId depositStatus type').lean();
 
-  for (const id of [...new Set(held.map((m) => m.stripeDepositIntentId))]) {
-    const pi = await stripe.paymentIntents.retrieve(id);
-    if (pi.status === 'requires_capture' || pi.status === 'requires_payment_method' || pi.status === 'requires_confirmation') {
-      await stripe.paymentIntents.cancel(id);
-    } else if (pi.status !== 'canceled') {
-      const err = new Error('A deposit for this project has already been charged — refund it in Stripe before deleting the project.');
-      err.statusCode = 409;
-      throw err;
+  let refundedCents = 0;
+
+  for (const intentId of depositsByIntent(msgs).keys()) {
+    let dep;
+    try {
+      dep = await getDepositState(intentId, siteId);
+    } catch (err) {
+      console.error(`[siteOpenItems] deposit ${intentId} check failed: ${err.message}`);
+      throw conflict('We could not check this project\'s deposit with the payment provider. The project was not deleted — please try again in a moment.');
+    }
+
+    if (dep.state === 'processing') {
+      throw conflict('A deposit payment for this project is still processing. The project was not deleted — please try again in a few minutes.');
+    }
+
+    try {
+      if (dep.state === 'hold') {
+        await stripe.paymentIntents.cancel(intentId);
+        await Message.updateMany({ stripeDepositIntentId: intentId }, { depositStatus: 'released' });
+      } else if (dep.state === 'charged' && dep.unusedCents > 0) {
+        await stripe.refunds.create(
+          {
+            payment_intent: intentId,
+            amount:         dep.unusedCents,
+            reason:         'requested_by_customer',
+            metadata:       { siteId: String(siteId), why: 'project_deleted_unused_deposit' },
+          },
+          // Same unused amount on the same charge = same refund. A retried or
+          // double-clicked delete can't refund twice; once a refund lands,
+          // refundedCents changes and unusedCents drops to zero anyway.
+          { idempotencyKey: `unused-deposit-${intentId}-${dep.refundedCents}-${dep.unusedCents}` }
+        );
+        refundedCents += dep.unusedCents;
+        console.log(`[siteOpenItems] refunded unused deposit ${usd(dep.unusedCents)} of ${usd(dep.chargedCents)} — PI ${intentId}, site ${siteId}`);
+      }
+    } catch (err) {
+      console.error(`[siteOpenItems] deposit ${intentId} release failed: ${err.message}`);
+      throw conflict('The payment provider could not release or refund this project\'s deposit. The project was not deleted — please try again, or contact support if it keeps happening.');
     }
   }
 
@@ -136,6 +283,8 @@ export async function releaseSiteOpenItems(siteId) {
       ],
     }),
   ]);
+
+  return { refundedCents };
 }
 
 /**

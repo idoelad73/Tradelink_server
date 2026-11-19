@@ -3,6 +3,9 @@ import bcrypt from 'bcrypt';
 
 const { Schema } = mongoose;
 
+// Optional work type a trade pro picks at registration or in their profile
+export const EMPLOYMENT_TYPES = ['self_employed', 'subcontractor'];
+
 const tradeProSchema = new Schema(
   {
     fullName:        { type: String, required: true, trim: true },
@@ -12,7 +15,7 @@ const tradeProSchema = new Schema(
     address:         { type: String, required: true },
     professionality: { type: String, required: true },
     // How the pro works — optional, chosen at registration
-    employmentType:  { type: String, enum: ['self_employed', 'subcontractor', null], default: null },
+    employmentType:  { type: String, enum: [...EMPLOYMENT_TYPES, null], default: null },
 
     hourlyRate:   { type: Number, default: null }, // $/hr — optional
 

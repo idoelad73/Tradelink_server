@@ -5,9 +5,8 @@ import Contractor   from '../models/Contractor.js';
 import WorkHoursOrder from '../models/WorkHoursOrder.js';
 import Receipt       from '../models/Receipt.js';
 import { protect, adminOnly } from '../middleware/auth.js';
-import { geocodeAddress } from '../utils/geocode.js';
 import { getAllTradeRates } from '../utils/tradeRates.js';
-import { siteLocationLabel } from '../utils/siteLocation.js';
+import { siteLocationLabel, resolveSiteLocation } from '../utils/siteLocation.js';
 
 import authRoutes       from './auth.js';
 import contractorRoutes from './contractor.js';
@@ -271,17 +270,31 @@ router.patch('/admin/sites/:id', protect, adminOnly, async (req, res, next) => {
     if (status       !== undefined) update.status       = status;
     if (tradesNeeded !== undefined) update.tradesNeeded = tradesNeeded;
 
-    // Address changed — re-geocode so location.coordinates doesn't go stale
-    if (address !== undefined) {
-      const coords = await geocodeAddress(address);
-      update.location = {
-        type: 'Point',
-        coordinates: coords ? [parseFloat(coords.lng), parseFloat(coords.lat)] : [0.0, 0.0],
-      };
+    // Address / ZIP / city changed — same rules as the contractor's own edit
+    // (utils/siteLocation.js): re-geocode, and keep zip + city in step with the
+    // address. They drive the "City · ZIP" label trade pros see, so re-geocoding
+    // alone left a project moved to Boston still showing "New York · 10028".
+    const { zip, city } = req.body;
+    if (address !== undefined || zip !== undefined || city !== undefined) {
+      let locInput = { address, zip, city };
+      if (!address) {
+        // ZIP/city-only edit keeps the stored street address (and its exact map point)
+        const current = await Site.findById(req.params.id).select('address').lean();
+        if (current?.address) locInput = { ...locInput, address: current.address };
+      }
+      const loc = await resolveSiteLocation(locInput, { required: false });
+      if (loc.error) return res.status(400).json({ message: loc.error });
+      if (loc.fields) {
+        Object.assign(update, loc.fields);
+        // New address with no ZIP in it and none supplied: clear the old ZIP/city
+        // rather than keep showing the previous location. Trade pros then see a
+        // neutral "Residential/Commercial project" until a ZIP is entered.
+        if (address && loc.fields.zip === undefined) { update.zip = ''; update.city = ''; }
+      }
     }
 
     const updated = await Site.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true })
-      .select('name type address tradesNeeded photo status')
+      .select('name type address zip city tradesNeeded photo status')
       .lean();
     if (!updated) return res.status(404).json({ message: 'Site not found' });
     res.json({ site: updated });

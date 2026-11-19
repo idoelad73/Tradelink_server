@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import request from 'supertest';
 import app from '../../app.js';
 import TradePro from '../../models/TradePro.js';
+import { createContractor, createTradePro, createSite, asContractor, asTrade } from '../helpers/factories.js';
 
 // Optional "Self-employed" / "Subcontractor" choice on trade registration.
 const register = (extra = {}) => {
@@ -39,5 +40,53 @@ describe('Trade registration — employmentType', () => {
     const { res, email } = await register({ employmentType: 'employee' });
     expect(res.status).toBe(400);
     expect(await TradePro.findOne({ email })).toBeNull();
+  });
+});
+
+// ── Trade search card shows the work type ─────────────────────────────────────
+
+describe('GET /contractor/sites/:id/find-trades — employmentType', () => {
+  it('returns each pro\'s work type (null when not set)', async () => {
+    const c    = await createContractor();
+    const here = { type: 'Point', coordinates: [-73.99, 40.73] };
+    const site = await createSite(c, { location: here, tradesNeeded: [{ name: 'Painter', workers_no: 1 }] });
+    await createTradePro({ fullName: 'Sub Pro',  location: here, employmentType: 'subcontractor' });
+    await createTradePro({ fullName: 'Plain Pro', location: here });
+
+    const res = await request(app)
+      .get(`/api/contractor/sites/${site._id}/find-trades`)
+      .query({ trade: 'Painter' })
+      .set(asContractor(c));
+
+    expect(res.status).toBe(200);
+    const byName = Object.fromEntries(res.body.results.map((p) => [p.fullName, p]));
+    expect(byName['Sub Pro'].employmentType).toBe('subcontractor');
+    expect(byName['Plain Pro'].employmentType ?? null).toBeNull();
+  });
+});
+
+describe('PATCH /trade/me — existing pros can set their work type', () => {
+  it('sets, clears and rejects bad values', async () => {
+    const pro = await createTradePro();
+    const patch = (employmentType) =>
+      request(app).patch('/api/trade/me').set(asTrade(pro)).send({ employmentType });
+
+    expect((await patch('self_employed')).status).toBe(200);
+    expect((await TradePro.findById(pro._id).lean()).employmentType).toBe('self_employed');
+
+    expect((await patch('')).status).toBe(200);
+    expect((await TradePro.findById(pro._id).lean()).employmentType).toBeNull();
+
+    expect((await patch('employee')).status).toBe(400);
+  });
+});
+
+describe('GET /contractor/trade-pros/:id/profile — employmentType', () => {
+  it('includes the work type', async () => {
+    const c   = await createContractor();
+    const pro = await createTradePro({ employmentType: 'subcontractor' });
+    const res = await request(app).get(`/api/contractor/trade-pros/${pro._id}/profile`).set(asContractor(c));
+    expect(res.status).toBe(200);
+    expect(res.body.pro.employmentType).toBe('subcontractor');
   });
 });

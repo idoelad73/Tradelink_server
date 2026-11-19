@@ -69,18 +69,48 @@ describe('delete project with open items', () => {
     expect(await Message.countDocuments({ site: site._id })).toBe(0);
   });
 
-  it('force refuses when a deposit was already charged (needs a refund)', async () => {
+  it('a deposit held on both the offer and the deposit record is listed once', async () => {
     const c = await createContractor();
     const tp = await createTradePro();
     const site = await createSite(c);
-    await createDepositMessage({ contractor: c, tradePro: tp, site });
-    stripeMock.paymentIntents.retrieve.mockResolvedValueOnce({ id: 'pi_test_deposit', status: 'succeeded' });
+    // confirmDeposit stamps the same PaymentIntent on both messages
+    await Message.create({
+      tradePro: tp._id, site: site._id, contractor: c._id, type: 'worker_offer', status: 'approved',
+      senderType: 'trade', tradeName: 'Painter', stripeDepositIntentId: 'pi_test_deposit', depositStatus: 'held',
+    });
+    await createDepositMessage({ contractor: c, tradePro: tp, site, minDeposit: 150 });
 
-    const res = await del(c, site, true);
-    expect(res.status).toBe(409);
-    expect(res.body.message).toMatch(/already been charged/);
-    expect(await Site.findById(site._id)).not.toBeNull();
-    expect(stripeMock.paymentIntents.cancel).not.toHaveBeenCalled();
+    const open = await list(c, site);
+    expect(open.body.items.filter((i) => i.kind === 'deposit')).toHaveLength(1);
+
+    expect((await del(c, site, true)).status).toBe(200);
+    expect(stripeMock.paymentIntents.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('a pending application is not described as a booking', async () => {
+    const c = await createContractor();
+    const applicant = await createTradePro({ fullName: 'Ann Applicant' });
+    const booked    = await createTradePro({ fullName: 'Bob Booked' });
+    const site = await createSite(c);
+    // 'order' = applied, contractor has not accepted yet; 'booked' = accepted
+    applicant.bookings.push({ siteId: site._id, siteName: site.name, dates: ['2026-12-01'], booking_date: '2026-12-01', status: 'order' });
+    booked.bookings.push({ siteId: site._id, siteName: site.name, dates: ['2026-12-02'], booking_date: '2026-12-02', status: 'booked' });
+    await applicant.save();
+    await booked.save();
+
+    const items = (await list(c, site)).body.items;
+    const forAnn = items.find((i) => i.label.includes('Ann Applicant'));
+    const forBob = items.find((i) => i.label.includes('Bob Booked'));
+
+    expect(forAnn.label).toMatch(/applied — not confirmed yet/);
+    expect(forAnn.label).not.toMatch(/is booked/);
+    expect(forAnn.pending).toBe(true);
+    expect(forBob.label).toMatch(/is booked/);
+    expect(forBob.pending).toBe(false);
+
+    // Both are still cleaned up on delete
+    expect((await del(c, site, true)).status).toBe(200);
+    expect((await TradePro.findById(applicant._id).lean()).bookings).toHaveLength(0);
   });
 
   it('hours awaiting approval block deletion, even with force', async () => {
@@ -114,6 +144,154 @@ describe('delete project with open items', () => {
     const site = await createSite(owner);
     expect((await list(other, site)).status).toBe(404);
     expect((await del(other, site, true)).status).toBe(404);
+  });
+});
+
+/**
+ * Approving a trade pro's hours CAPTURES the whole deposit, so "deposit already
+ * charged" is the normal state of a finished job. Deleting such a project
+ * refunds only the unused part to the contractor's card; money paid out for
+ * approved work is never touched.
+ */
+describe('delete project whose deposit was charged', () => {
+  // Stripe's view of a captured $1,000 deposit
+  const charged = (extra = {}) => ({
+    id: 'pi_test_deposit', status: 'succeeded', amount: 100_000, amount_received: 100_000,
+    latest_charge: { id: 'ch_test_deposit', amount_refunded: 0 }, ...extra,
+  });
+  // A paid $400 work order that drew on the deposit (8h × $50 × 1 worker)
+  const paidOrder = (c, tp, site, extra = {}) => createWorkHoursOrder({
+    contractor: c, tradePro: tp, site, paymentStatus: 'paid', stripePaymentIntentId: 'pi_test_deposit', ...extra,
+  });
+  const setup = async () => {
+    const c = await createContractor();
+    const tp = await createTradePro();
+    const site = await createSite(c);
+    await createDepositMessage({ contractor: c, tradePro: tp, site, minDeposit: 1000 });
+    return { c, tp, site };
+  };
+
+  it('lists the unused part as a refund, then refunds exactly that and deletes', async () => {
+    const { c, tp, site } = await setup();
+    await paidOrder(c, tp, site);
+    stripeMock.paymentIntents.retrieve.mockResolvedValue(charged());
+
+    const open = await list(c, site);
+    expect(open.body.blocking).toBe(false);
+    const item = open.body.items.find((i) => i.kind === 'deposit_refund');
+    expect(item).toMatchObject({ amount: 600, detail: '$600.00 of the $1000.00 charged', blocking: false });
+    expect(open.body.items.some((i) => /held/i.test(i.label))).toBe(false);   // not described as a hold
+
+    expect((await del(c, site)).status).toBe(409);                            // still asks first
+    expect(stripeMock.refunds.create).not.toHaveBeenCalled();
+
+    const res = await del(c, site, true);
+    expect(res.status).toBe(200);
+    expect(res.body.refundedAmount).toBe(600);
+    expect(stripeMock.refunds.create).toHaveBeenCalledTimes(1);
+    expect(stripeMock.refunds.create.mock.calls[0][0]).toMatchObject({ payment_intent: 'pi_test_deposit', amount: 60_000 });
+    expect(stripeMock.paymentIntents.cancel).not.toHaveBeenCalled();          // a charge can't be cancelled
+    expect(await Site.findById(site._id)).toBeNull();
+  });
+
+  it('a fully used deposit is not an open item — the finished project just deletes', async () => {
+    const { c, tp, site } = await setup();
+    await paidOrder(c, tp, site, { actual_hours: 20 });                       // 20h × $50 = $1,000
+    stripeMock.paymentIntents.retrieve.mockResolvedValue(charged());
+
+    expect((await list(c, site)).body.items).toEqual([]);
+    const res = await del(c, site);                                            // no force needed
+    expect(res.status).toBe(200);
+    expect(res.body.refundedAmount).toBe(0);
+    expect(stripeMock.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it('work beyond the deposit (overage) never produces a negative or extra refund', async () => {
+    const { c, tp, site } = await setup();
+    await paidOrder(c, tp, site, { actual_hours: 30 });                       // $1,500 > $1,000 deposit
+    stripeMock.paymentIntents.retrieve.mockResolvedValue(charged());
+
+    expect((await del(c, site)).status).toBe(200);
+    expect(stripeMock.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it('counts what was already refunded — only the remainder goes back', async () => {
+    const { c, tp, site } = await setup();
+    await paidOrder(c, tp, site);                                              // $400 used
+    stripeMock.paymentIntents.retrieve.mockResolvedValue(
+      charged({ latest_charge: { id: 'ch_test_deposit', amount_refunded: 25_000 } })   // $250 already back
+    );
+
+    const res = await del(c, site, true);
+    expect(res.status).toBe(200);
+    expect(stripeMock.refunds.create.mock.calls[0][0].amount).toBe(35_000);    // 1000 − 400 − 250
+  });
+
+  it('nothing is refunded twice once the unused part has gone back', async () => {
+    const { c, tp, site } = await setup();
+    await paidOrder(c, tp, site);
+    stripeMock.paymentIntents.retrieve.mockResolvedValue(
+      charged({ latest_charge: { id: 'ch_test_deposit', amount_refunded: 60_000 } })
+    );
+
+    expect((await del(c, site)).status).toBe(200);
+    expect(stripeMock.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it('charged with no work done refunds the whole deposit', async () => {
+    const { c, site } = await setup();
+    stripeMock.paymentIntents.retrieve.mockResolvedValue(charged());
+
+    const res = await del(c, site, true);
+    expect(res.body.refundedAmount).toBe(1000);
+    expect(stripeMock.refunds.create.mock.calls[0][0].amount).toBe(100_000);
+  });
+
+  it('keeps the project when the refund fails', async () => {
+    const { c, tp, site } = await setup();
+    await paidOrder(c, tp, site);
+    stripeMock.paymentIntents.retrieve.mockResolvedValue(charged());
+    stripeMock.refunds.create.mockRejectedValue(new Error('charge_disputed'));
+
+    const res = await del(c, site, true);
+    expect(res.status).toBe(409);
+    expect(res.body.message).toMatch(/not deleted/);
+    expect(res.body.message).not.toMatch(/charge_disputed/);                   // no raw Stripe text
+    expect(await Site.findById(site._id)).not.toBeNull();
+  });
+
+  it('keeps the project and moves no money when Stripe cannot be reached', async () => {
+    const { c, site } = await setup();
+    stripeMock.paymentIntents.retrieve.mockRejectedValue(new Error('network down'));
+
+    const open = await list(c, site);                                          // still lists the deposit
+    expect(open.status).toBe(200);
+    expect(open.body.items).toHaveLength(1);
+
+    const res = await del(c, site, true);
+    expect(res.status).toBe(409);
+    expect(await Site.findById(site._id)).not.toBeNull();
+    expect(stripeMock.refunds.create).not.toHaveBeenCalled();
+    expect(stripeMock.paymentIntents.cancel).not.toHaveBeenCalled();
+  });
+
+  it('end to end: approve hours (deposit captured) → the paid project can be deleted', async () => {
+    const { c, tp, site } = await setup();
+    const pending = await createPendingPaymentMessage({ contractor: c, tradePro: tp, site });
+
+    // Approval captures the hold (mock: requires_capture → captured)
+    await request(app).patch(`/api/contractor/payment-approvals/${pending._id}`)
+      .set(asContractor(c)).send({ status: 'approved' }).expect(200);
+
+    // The deposit record no longer claims to be a mere hold
+    const record = await Message.findOne({ site: site._id, type: 'payment', status: 'deposited' }).lean();
+    expect(record.depositStatus).toBe('captured');
+
+    stripeMock.paymentIntents.retrieve.mockResolvedValue(charged());           // Stripe now reports the charge
+    const res = await del(c, site, true);
+    expect(res.status).toBe(200);                                              // was 409 "refund it in Stripe"
+    expect(res.body.refundedAmount).toBe(600);                                 // $1,000 − the $400 job
+    expect(await Site.findById(site._id)).toBeNull();
   });
 });
 

@@ -25,4 +25,27 @@ describe('validatePassword', () => {
   it('rejects non-strings', () => {
     expect(validatePassword(undefined).ok).toBe(false);
   });
+
+  // bcrypt only reads the first 72 bytes — anything longer would be silently
+  // cut, so two passwords sharing their first 72 bytes would both log in.
+  describe('maximum length (72 bytes)', () => {
+    const base = 'Aa!';   // satisfies upper + lower + symbol
+
+    it('accepts exactly 72 characters', () => {
+      expect(validatePassword(base + 'b'.repeat(69)).ok).toBe(true);
+    });
+
+    it('rejects 73 characters and says why', () => {
+      const r = validatePassword(base + 'b'.repeat(70));
+      expect(r.ok).toBe(false);
+      expect(r.unmet).toEqual(['be at most 72 characters long']);
+      expect(r.message).toMatch(/at most 72 characters/);
+    });
+
+    it('counts bytes, not characters — multi-byte letters use more of the limit', () => {
+      // 'é' is 2 bytes in UTF-8: 3 + 34×2 = 71 bytes fits, 3 + 35×2 = 73 does not
+      expect(validatePassword(base + 'é'.repeat(34)).ok).toBe(true);
+      expect(validatePassword(base + 'é'.repeat(35)).ok).toBe(false);
+    });
+  });
 });

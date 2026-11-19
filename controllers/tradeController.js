@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { siteLocationLabel } from '../utils/siteLocation.js';
-import TradePro from '../models/TradePro.js';
+import { getBookedSiteIds, siteForTrade, maskBookingsForTrade } from '../utils/siteVisibility.js';
+import TradePro, { EMPLOYMENT_TYPES } from '../models/TradePro.js';
 import Contractor from '../models/Contractor.js';
 import Message from '../models/Message.js';
 import Site from '../models/Site.js';
@@ -136,6 +137,10 @@ export async function getMe(req, res, next) {
       }
     }
 
+    // The bookings snapshot stores a project's real name + address from the
+    // moment the trade pro APPLIED — hide them until the contractor confirms.
+    tradeObj.bookings = await maskBookingsForTrade(req.userId, tradeObj.bookings);
+
     res.json({ trade: { ...tradeObj, availabilityMessages: messageCount } });
   } catch (err) {
     next(err);
@@ -145,8 +150,15 @@ export async function getMe(req, res, next) {
 // PATCH /api/trade/me
 export async function updateMe(req, res, next) {
   try {
-    const { fullName, phone, address, professionality, hourlyRate, locationConsent } = req.body;
+    const { fullName, phone, address, professionality, hourlyRate, locationConsent, employmentType } = req.body;
     const updates = {};
+    // Optional work type — '' clears it
+    if (employmentType !== undefined) {
+      if (employmentType && !EMPLOYMENT_TYPES.includes(employmentType)) {
+        return res.status(400).json({ message: 'Employment type must be "self_employed" or "subcontractor".' });
+      }
+      updates.employmentType = employmentType || null;
+    }
     if (fullName        !== undefined) updates.fullName        = fullName;
     if (phone           !== undefined) updates.phone           = phone;
     if (address         !== undefined) updates.address         = address;
@@ -164,7 +176,10 @@ export async function updateMe(req, res, next) {
       updates,
       { new: true, runValidators: true }
     );
-    res.json({ trade });
+    // Same masking as GET /me — this response carries the bookings snapshot too.
+    const tradeObj = trade.toObject();
+    tradeObj.bookings = await maskBookingsForTrade(req.userId, tradeObj.bookings);
+    res.json({ trade: tradeObj });
   } catch (err) {
     next(err);
   }
@@ -362,15 +377,33 @@ export async function updateSchedule(req, res, next) {
 // Returns availability requests + approvals sent TO this trade pro (not their own applications)
 export async function getMessages(req, res, next) {
   try {
-    const messages = await Message.find({
-      tradePro: req.userId,
-      type: { $in: ['availability', 'approval'] },
-    })
-      .populate('site',       'name address type photo tradesNeeded')
-      .populate('contractor', 'companyName email')
-      .sort({ createdAt: -1 })
-      .lean();
-    res.json({ messages });
+    const [messages, pro] = await Promise.all([
+      Message.find({
+        tradePro: req.userId,
+        type: { $in: ['availability', 'approval'] },
+      })
+        .populate('site',       'name address zip city type photo tradesNeeded')
+        .populate('contractor', 'companyName email')
+        .sort({ createdAt: -1 })
+        .lean(),
+      TradePro.findById(req.userId).select('professionality').lean(),
+    ]);
+
+    // An availability request arrives BEFORE the contractor has confirmed
+    // anyone, so the project's name/address stay hidden until they do — and
+    // other trades' budgets and rate notes are never included at all.
+    const booked = await getBookedSiteIds(req.userId, messages.map((m) => m.site?._id));
+    res.json({
+      messages: messages.map((m) => (m.site
+        ? {
+            ...m,
+            site: siteForTrade(m.site, {
+              booked:       booked.has(String(m.site._id)),
+              ownTradeName: m.tradeName || pro?.professionality,
+            }),
+          }
+        : m)),
+    });
   } catch (err) {
     next(err);
   }
@@ -392,7 +425,7 @@ export async function getScheduleBookings(req, res, next) {
         type: { $in: ['application', 'availability', 'worker_offer'] },
         requestedDate: { $nin: [null, ''] },
       })
-        .populate('site', 'name address')
+        .populate('site', 'name address zip city type')
         .select('site contractor requestedDate workersOffered totalHours status tradeName type')
         .lean(),
       TradePro.findById(req.userId).select('professionality').lean(),
@@ -435,13 +468,20 @@ export async function getScheduleBookings(req, res, next) {
       }
     }
 
+    // Real project name + address only once the contractor has confirmed this
+    // trade pro — a pending application shows "City · ZIP" instead.
+    const confirmedSites = await getBookedSiteIds(req.userId, siteIds);
+
     const bookings = [...bestByKey.values()].map((m) => {
       const siteId = m.site?._id ? String(m.site._id) : null;
+      const reveal = siteId && confirmedSites.has(siteId);
       return {
         date:         m.requestedDate,
         siteId,
-        siteName:     m.site?.name || m.tradeName || '—',
-        siteAddress:  m.site?.address || '',
+        siteName:     m.site
+          ? (reveal ? m.site.name : siteLocationLabel(m.site))
+          : (m.tradeName || '—'),
+        siteAddress:  reveal ? (m.site.address || '') : '',
         contractorId: m.contractor ? String(m.contractor) : null,
         workers:      m.workersOffered ?? 1,
         totalHours:   siteId ? (siteHoursMap[siteId] ?? null) : (m.totalHours ?? null),
@@ -563,7 +603,7 @@ export async function requestReschedule(req, res, next) {
       return res.status(409).json({ notAvailable: true });
     }
 
-    const site = await Site.findById(siteId).select('contractor name address');
+    const site = await Site.findById(siteId).select('contractor name address zip city type');
     if (!site) return res.status(404).json({ message: 'Site not found' });
 
     // Create a reschedule request message to the contractor
@@ -577,7 +617,10 @@ export async function requestReschedule(req, res, next) {
       type:          'reschedule',
     });
 
-    res.json({ ok: true, siteName: site.name });
+    // This endpoint accepts any siteId, so the real name is only echoed back to
+    // a trade pro the contractor has confirmed on the project.
+    const confirmed = (await getBookedSiteIds(req.userId, [siteId])).has(String(siteId));
+    res.json({ ok: true, siteName: confirmed ? site.name : siteLocationLabel(site) });
   } catch (err) {
     next(err);
   }
@@ -793,7 +836,8 @@ export async function applyToJob(req, res, next) {
       (t) => t.name.toLowerCase() === pro.professionality.toLowerCase()
     );
     if (!tradeEntry || tradeEntry.assigned) {
-      return res.status(409).json({ assigned: true, siteName: site.name });
+      // Never the real name here — this answers ANY trade pro, booked or not.
+      return res.status(409).json({ assigned: true, siteName: siteLocationLabel(site) });
     }
 
     // ── Validate worker slots ──────────────────────────────────────────────
@@ -854,7 +898,8 @@ export async function applyToJob(req, res, next) {
     const contractorEmail = site.contractor?.email;
     const companyName     = site.contractor?.companyName || 'Contractor';
 
-    res.json({ ok: true, siteName: site.name, contractorName: companyName });
+    // Applying does not reveal the project — the contractor has not confirmed yet.
+    res.json({ ok: true, siteName: siteLocationLabel(site), contractorName: companyName });
   } catch (err) {
     if (err.code === 11000) {
       return res.status(409).json({ duplicate: true });

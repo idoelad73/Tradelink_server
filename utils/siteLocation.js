@@ -22,23 +22,55 @@ const US_STATES = new Set([
  *   "182 Bennett Avenue, New York, NY 10040, USA" → { zip: '10040', city: 'New York' }
  * Returns { zip: '', city: '' } for what it can't read.
  */
+// Words that introduce a unit / box / road NUMBER — a 5-digit number right after
+// one of these is not a ZIP ("Apt 10001", "PO Box 12345", "Route 10001").
+const NUMBER_PREFIX = /(?:^|\s)(?:apt|apartment|unit|suite|ste|box|floor|fl|room|rm|bldg|building|lot|no|number|route|rte|rt|hwy|highway|#)\.?\s*#?$/i;
+
+// A ZIP is the LAST thing in its comma-separated part: "NY 10028", "10118",
+// "206 west 21st 10011". A 5-digit number anywhere else is a house number
+// ("12345 Main Street", "20500 Pennsylvania Ave") and is ignored.
+function zipAtEnd(part) {
+  const m = part.match(/(?:^|\s)(\d{5}(?:-\d{4})?)$/);
+  if (!m) return null;
+  const before = part.slice(0, m.index).trim();
+  if (NUMBER_PREFIX.test(before)) return null;
+  return { zip: m[1], before };
+}
+
+// "New York NY" → "New York"; "Brooklyn" → "Brooklyn"; "NY" → "" (just a state)
+function stripTrailingState(text) {
+  const upper = text.toUpperCase();
+  if (US_STATES.has(upper)) return '';
+  for (const state of US_STATES) {
+    if (upper.endsWith(` ${state}`)) return text.slice(0, text.length - state.length).trim();
+  }
+  return text;
+}
+
 export function parseUsAddress(address = '') {
   const parts = String(address).split(',').map((p) => p.trim()).filter(Boolean)
     .filter((p) => !/^(USA|US|United States( of America)?)$/i.test(p));
 
-  let zip = '';
+  let found = null;
   let zipIdx = -1;
   for (let i = parts.length - 1; i >= 0; i--) {
-    const m = parts[i].match(/\b(\d{5}(?:-\d{4})?)\b/);
-    if (m) { zip = m[1]; zipIdx = i; break; }
+    found = zipAtEnd(parts[i]);
+    if (found) { zipIdx = i; break; }
   }
-  if (zipIdx === -1) return { zip: '', city: '' };
+  if (!found) return { zip: '', city: '' };
+  const { zip, before } = found;
+
+  // City written in the same part as the ZIP: "Brooklyn 11201", "New York NY 10028".
+  // Not for the street line (index 0) — there it can't be told apart from the street.
+  if (zipIdx >= 1) {
+    const samePartCity = stripTrailingState(before);
+    if (samePartCity) return { zip, city: samePartCity };
+  }
 
   // "NY 10028" / "New York 10018" → state and zip in the same part; city is the part before.
   // "10118" alone → the part before may be a state ("New York"), skip it.
-  const withoutZip = parts[zipIdx].replace(zip, '').trim().toUpperCase();
   let i = zipIdx - 1;
-  if (!withoutZip && i >= 0 && US_STATES.has(parts[i].toUpperCase())) i--;
+  if (!before && i >= 0 && US_STATES.has(parts[i].toUpperCase())) i--;
   const city = i >= 1 ? parts[i] : '';   // index 0 is the street line
   return { zip, city };
 }

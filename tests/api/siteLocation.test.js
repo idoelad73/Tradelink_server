@@ -4,7 +4,7 @@ import app from '../../app.js';
 import Site from '../../models/Site.js';
 import { geocodeAddress, geocodeZip } from '../../utils/geocode.js';
 import { parseUsAddress, siteLocationLabel } from '../../utils/siteLocation.js';
-import { createContractor, createTradePro, createSite, asContractor, asTrade } from '../helpers/factories.js';
+import { createContractor, createTradePro, createSite, createAdmin, asContractor, asTrade } from '../helpers/factories.js';
 
 /**
  * Projects are entered as a private street address + ZIP (required) + city
@@ -124,8 +124,31 @@ describe('parseUsAddress / siteLocationLabel', () => {
     ['182 Bennett Avenue, New York, NY 10040, USA',  '10040', 'New York'],
     ['206 west 21st 10011',                          '10011', ''],
     ['Arlozerov 5 Kfar sava,israel',                 '',      ''],
+    // City written in the same part as the ZIP
+    ['12 Court St, Brooklyn 11201',                  '11201', 'Brooklyn'],
+    ['12 Court St, Brooklyn NY 11201',               '11201', 'Brooklyn'],
+    ['500 Elm St, Austin, TX 78701-1234',            '78701-1234', 'Austin'],
   ])('%s', (address, zip, city) => {
     expect(parseUsAddress(address)).toEqual({ zip, city });
+  });
+
+  // A 5-digit house, apartment or box number is not a ZIP. These used to be
+  // saved as the project's ZIP and shown to trade pros as its location.
+  it.each([
+    '12345 Main Street, Springfield, IL',
+    '20500 Pennsylvania Ave, Washington',
+    '1 Main St, Apt 10001, New York, NY',
+    '1 Main St, Suite 20500, Chicago, IL',
+    '1 Main St, Unit #30301, Atlanta, GA',
+    'PO Box 12345, Denver, CO',
+    '12345 Main Street',
+  ])('no ZIP in "%s"', (address) => {
+    expect(parseUsAddress(address)).toEqual({ zip: '', city: '' });
+  });
+
+  it('a 5-digit house number does not hide the real ZIP later in the address', () => {
+    expect(parseUsAddress('12345 Main Street, Springfield, IL 62701')).toEqual({ zip: '62701', city: 'Springfield' });
+    expect(parseUsAddress('1 Main St, Apt 10001, New York, NY 10028')).toEqual({ zip: '10028', city: 'New York' });
   });
 
   it('labels fall back sensibly', () => {
@@ -171,5 +194,76 @@ describe('editing the street address', () => {
     expect(res.status).toBe(200);
     expect(res.body.site).toMatchObject({ address: '9 Elm St, Brooklyn, NY 11201', zip: '11201', city: 'Brooklyn' });
     expect(geocodeAddress).toHaveBeenCalledWith('9 Elm St, Brooklyn, NY 11201');
+  });
+});
+
+// The admin dashboard edits a project through its own route. It used to
+// re-geocode the address but leave zip + city alone, so trade pros kept seeing
+// the old "City · ZIP".
+describe('admin edit keeps ZIP and city in step with the address', () => {
+  const adminPatch = (admin, site, body) =>
+    request(app).patch(`/api/admin/sites/${site._id}`).set(asContractor(admin)).send(body);
+  const nySite = (owner) => createSite(owner, {
+    address: '1048 5th Avenue, New York, NY 10028', zip: '10028', city: 'New York',
+  });
+
+  it('a new address updates zip, city and the label trade pros see', async () => {
+    const admin = await createAdmin();
+    const site  = await nySite(await createContractor());
+
+    const res = await adminPatch(admin, site, { address: '99 Beacon St, Boston, MA 02108' });
+    expect(res.status).toBe(200);
+    expect(res.body.site).toMatchObject({ zip: '02108', city: 'Boston' });
+
+    const saved = await Site.findById(site._id).lean();
+    expect(saved).toMatchObject({ address: '99 Beacon St, Boston, MA 02108', zip: '02108', city: 'Boston' });
+    expect(siteLocationLabel(saved)).toBe('Boston · 02108');
+  });
+
+  it('a new address with no ZIP clears the old one instead of keeping the wrong city', async () => {
+    const admin = await createAdmin();
+    const site  = await nySite(await createContractor());
+
+    await adminPatch(admin, site, { address: '99 Beacon St, Boston' }).expect(200);
+
+    const saved = await Site.findById(site._id).lean();
+    expect(saved.zip).toBe('');
+    expect(saved.city).toBe('');
+    expect(siteLocationLabel(saved)).not.toMatch(/New York|10028/);
+  });
+
+  it('an explicit ZIP + city wins over what the address says', async () => {
+    const admin = await createAdmin();
+    const site  = await nySite(await createContractor());
+
+    await adminPatch(admin, site, { address: '99 Beacon St, Boston, MA 02108', zip: '02109', city: 'Downtown Boston' }).expect(200);
+    expect(await Site.findById(site._id).lean()).toMatchObject({ zip: '02109', city: 'Downtown Boston' });
+  });
+
+  it('a ZIP-only edit keeps the street address', async () => {
+    const admin = await createAdmin();
+    const site  = await nySite(await createContractor());
+
+    await adminPatch(admin, site, { zip: '10029' }).expect(200);
+    const saved = await Site.findById(site._id).lean();
+    expect(saved.zip).toBe('10029');
+    expect(saved.address).toBe('1048 5th Avenue, New York, NY 10028');
+  });
+
+  it('rejects an invalid ZIP and changes nothing', async () => {
+    const admin = await createAdmin();
+    const site  = await nySite(await createContractor());
+
+    const res = await adminPatch(admin, site, { zip: 'abc' });
+    expect(res.status).toBe(400);
+    expect((await Site.findById(site._id).lean()).zip).toBe('10028');
+  });
+
+  it('an edit that does not touch the location leaves it alone', async () => {
+    const admin = await createAdmin();
+    const site  = await nySite(await createContractor());
+
+    await adminPatch(admin, site, { status: 'on_hold' }).expect(200);
+    expect(await Site.findById(site._id).lean()).toMatchObject({ zip: '10028', city: 'New York', status: 'on_hold' });
   });
 });
