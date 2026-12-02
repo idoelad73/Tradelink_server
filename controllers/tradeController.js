@@ -13,6 +13,9 @@ import jwt from 'jsonwebtoken';
 import { uploadPhoto } from '../utils/cloudinary.js';
 import { geocodeAddress } from '../utils/geocode.js';
 import { getWorkersCommitted } from '../utils/workerSlots.js';
+import { isPastDate } from '../utils/dateKeys.js';
+import { relocateTradePro, saveTradeProLocation, usesLiveGps } from '../utils/tradeProLocation.js';
+import { owedDollars } from '../utils/orderPayout.js';
 
 // Force BSON Double so MongoDB stores as Float64, not Int32
 const toDouble = (v) => new mongoose.mongo.Double(parseFloat(v));
@@ -171,11 +174,21 @@ export async function updateMe(req, res, next) {
       updates.photo = result.secure_url;
     }
 
-    const trade = await TradePro.findByIdAndUpdate(
+    const before = updates.address !== undefined
+      ? await TradePro.findById(req.userId).select('address').lean()
+      : null;
+
+    let trade = await TradePro.findByIdAndUpdate(
       req.userId,
       updates,
       { new: true, runValidators: true }
     );
+
+    // New address → move the pro's map position to it, unless live GPS is
+    // driving their position (production with location sharing on)
+    if (before && trade && before.address !== trade.address && (!usesLiveGps() || !trade.locationConsent)) {
+      if (await relocateTradePro(req.userId)) trade = await TradePro.findById(req.userId);
+    }
     // Same masking as GET /me — this response carries the bookings snapshot too.
     const tradeObj = trade.toObject();
     tradeObj.bookings = await maskBookingsForTrade(req.userId, tradeObj.bookings);
@@ -338,19 +351,26 @@ export async function updateLocation(req, res, next) {
     if (lat === undefined || lng === undefined)
       return res.status(400).json({ message: 'lat and lng are required' });
 
-    // Use raw collection API to bypass Mongoose schema casting.
-    // Mongoose's Number caster calls .valueOf() on BSON Double objects,
-    // converting them back to plain JS numbers which the driver stores as Int32.
-    const { Double } = mongoose.mongo;
-    await TradePro.collection.updateOne(
-      { _id: new mongoose.Types.ObjectId(req.userId) },
-      { $set: {
-        'location.type': 'Point',
-        'location.coordinates': [new Double(parseFloat(lng)), new Double(parseFloat(lat))],
-      }}
-    );
+    // A number, or text that is entirely a number ("40.65") — not "40abc", an
+    // array, or true (parseFloat used to accept those).
+    const coord = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '')) ? Number(v) : NaN;
+    const la = coord(lat), ln = coord(lng);
+    if (!Number.isFinite(la) || !Number.isFinite(ln))
+      return res.status(400).json({ message: 'lat and lng must be numbers' });
+    // A position that is not on Earth. Checked here because the map index
+    // rejects it at write time — that surfaced as a 500, after "last seen" had
+    // already been saved with the bad value.
+    if (la < -90 || la > 90 || ln < -180 || ln > 180)
+      return res.status(400).json({ message: 'lat must be between -90 and 90, and lng between -180 and 180' });
 
-    console.log(`[updateLocation] ${req.userId} → lat=${lat}, lng=${lng}`);
+    // Always kept as "last seen". In 'live' mode (production) it also moves the
+    // pro on the map — they drive between jobs. In 'address' mode (testing)
+    // the map position stays at their registered address.
+    await TradePro.updateOne(
+      { _id: req.userId },
+      { $set: { lastSeenLocation: { lat: la, lng: ln, at: new Date() } } },
+    );
+    if (usesLiveGps()) await saveTradeProLocation(req.userId, { lat: la, lng: ln });
     res.json({ message: 'Location updated' });
   } catch (err) {
     next(err);
@@ -764,6 +784,8 @@ export async function findJobs(req, res, next) {
         (t) => t.name.toLowerCase() === professionality.toLowerCase()
       );
       if (tradeEntry?.requiredDate && bookedDates.has(tradeEntry.requiredDate)) return false;
+      // Jobs whose date has already passed are no longer relevant
+      if (isPastDate(tradeEntry?.requiredDate)) return false;
 
       // Optional minimum contractor grade — mirrors the contractor-side trade
       // rating filter: graded contractors must meet the bar, while ungraded ones
@@ -838,6 +860,12 @@ export async function applyToJob(req, res, next) {
     if (!tradeEntry || tradeEntry.assigned) {
       // Never the real name here — this answers ANY trade pro, booked or not.
       return res.status(409).json({ assigned: true, siteName: siteLocationLabel(site) });
+    }
+
+    // A job whose date has passed can't be applied to (the search hides them;
+    // this also covers a stale page or a direct API call)
+    if (isPastDate(tradeEntry.requiredDate) || isPastDate(date)) {
+      return res.status(410).json({ expired: true, message: "This job's date has already passed." });
     }
 
     // ── Validate worker slots ──────────────────────────────────────────────
@@ -1191,8 +1219,10 @@ export async function getPayoutBlocked(req, res, next) {
 
     if (!blocked.length) return res.json({ blocked: false });
 
+    // Only the part that has not been delivered — a job can be partly paid.
+    const owedOf = (o) => (o.payment_sum > 0 ? owedDollars(o) : 0);
     const totalOwed = parseFloat(
-      blocked.reduce((sum, o) => sum + (o.payment_sum ?? 0), 0).toFixed(2)
+      blocked.reduce((sum, o) => sum + owedOf(o), 0).toFixed(2)
     );
 
     res.json({
@@ -1204,7 +1234,7 @@ export async function getPayoutBlocked(req, res, next) {
       jobs: blocked.map(o => ({
         site:   o.site_id?.name ?? '—',
         date:   o.date,
-        amount: o.payment_sum ?? 0,
+        amount: owedOf(o),
       })),
     });
   } catch (err) {

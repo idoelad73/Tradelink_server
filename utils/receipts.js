@@ -1,5 +1,6 @@
 import Counter from '../models/Counter.js';
 import Receipt from '../models/Receipt.js';
+import WorkHoursOrder from '../models/WorkHoursOrder.js';
 import { deliverMailWarning } from './safeMail.js';
 import { contractorReceiptEmail, tradeReceiptEmail } from '../email_templates/paymentReceipt.js';
 import { contractorReceiptPdf, tradeReceiptPdf } from '../email_templates/receiptPdf.js';
@@ -171,4 +172,54 @@ export async function issueOrderReceipts({
   });
 
   return { skipped: false, contractor: contractorResult, trade: tradeResult };
+}
+
+/**
+ * Issues the receipts for an order whose payout was completed LATER than the
+ * approval — delivered from the trade pro's Wallet (settleOwedTransfers).
+ *
+ * At approval, a payout that could not be sent (or was only partly sent) gets a
+ * plain notice instead of a receipt, and that notice promises: "You'll receive
+ * your receipt automatically once it does". Nothing kept that promise — the
+ * money was delivered later and neither side ever got a receipt for the job.
+ *
+ * Loads the order itself, so the caller only needs the id. Issues only for an
+ * order that is now recorded as paid, and (through issueOrderReceipts) never a
+ * second set. Never throws: a receipt problem must not fail the payout request
+ * that triggered it — the receipt rows record what was and wasn't delivered.
+ *
+ * @returns {Promise<{ skipped: boolean, contractor?: object, trade?: object }>}
+ */
+export async function issueReceiptsForPaidOrder(orderId) {
+  try {
+    const order = await WorkHoursOrder.findById(orderId)
+      .populate('contractor_id', 'companyName email')
+      .populate('trade_id',      'fullName professionality email')
+      .populate('site_id',       'name address')
+      .lean();
+    if (!order || order.paymentStatus !== 'paid') return { skipped: true };
+
+    const orderSum     = order.order_sum   ?? 0;
+    const payoutAmount = order.payment_sum ?? 0;
+    const feeDollars   = order.fee_sum ?? parseFloat((orderSum - payoutAmount).toFixed(2));
+
+    const issued = await issueOrderReceipts({
+      order,
+      contractor: order.contractor_id,
+      tradePro:   order.trade_id,
+      site:       order.site_id,
+      orderSum,
+      feeDollars,
+      payoutAmount,
+    });
+
+    if (issued.skipped) return issued;
+    // Same meaning as in the approval flow: the contractor's receipt went out.
+    if (issued.contractor?.ok) await WorkHoursOrder.findByIdAndUpdate(orderId, { receiptSent: true });
+    console.log(`[receipts] order ${orderId} paid from the wallet — receipts: contractor=${issued.contractor?.ok ? 'sent' : 'NOT sent'} trade=${issued.trade?.ok ? 'sent' : 'NOT sent'}`);
+    return issued;
+  } catch (err) {
+    console.error(`[receipts] could not issue receipts for order ${orderId}: ${err.message}`);
+    return { skipped: true, failed: true };
+  }
 }

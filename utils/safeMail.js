@@ -42,6 +42,8 @@ export async function deliverMail({ to, stage, build }) {
  */
 export async function deliverMailWarning({ to, stage, build }, warnings) {
   const result = await deliverMail({ to, stage, build });
-  if (result.error) warnings?.push({ stage, message: result.error });
+  // The mail provider's own error text is logged by deliverMail. It is not
+  // passed on: it can name internal addresses or account details.
+  if (result.error) warnings?.push({ stage, message: 'An email about this could not be sent. Nothing else was affected.' });
   return result;
 }

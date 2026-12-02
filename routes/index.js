@@ -7,6 +7,7 @@ import Receipt       from '../models/Receipt.js';
 import { protect, adminOnly } from '../middleware/auth.js';
 import { getAllTradeRates } from '../utils/tradeRates.js';
 import { siteLocationLabel, resolveSiteLocation } from '../utils/siteLocation.js';
+import { commissionReport } from '../utils/commissionReport.js';
 
 import authRoutes       from './auth.js';
 import contractorRoutes from './contractor.js';
@@ -153,6 +154,19 @@ router.get('/admin/stats', protect, adminOnly, async (_req, res, next) => {
       ordersByMonth: ordersByMonthRaw.map(r => ({ month: r._id, total: r.total })),
     });
   } catch (err) {
+    next(err);
+  }
+});
+
+// Admin — TradeLink commission collected (sum of fee_sum on approved orders).
+// ?from=YYYY-MM-DD&to=YYYY-MM-DD (New York approval days, both optional).
+router.get('/admin/commission', protect, adminOnly, async (req, res, next) => {
+  try {
+    const from = req.query.from ? String(req.query.from) : undefined;
+    const to   = req.query.to   ? String(req.query.to)   : undefined;
+    res.json(await commissionReport({ from, to }));
+  } catch (err) {
+    if (err.statusCode === 400) return res.status(400).json({ message: err.message });
     next(err);
   }
 });

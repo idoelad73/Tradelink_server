@@ -31,7 +31,7 @@ const leaks = (body) => {
 };
 
 const apply = (tp, site) =>
-  request(app).post(`/api/trade/jobs/${site._id}/apply`).set(asTrade(tp)).send({ date: '2026-12-01' });
+  request(app).post(`/api/trade/jobs/${site._id}/apply`).set(asTrade(tp)).send({ date: '2099-12-01' });
 const me       = (tp) => request(app).get('/api/trade/me').set(asTrade(tp));
 const schedule = (tp) => request(app).get('/api/trade/schedule-bookings').set(asTrade(tp));
 const messages = (tp) => request(app).get('/api/trade/messages').set(asTrade(tp));

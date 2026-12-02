@@ -66,7 +66,16 @@ import jwt from 'jsonwebtoken';
 import stripe from '../utils/stripe.js';
 import { contractorApprovalPendingEmail, tradePayoutBlockedEmail } from '../email_templates/approvalNotice.js';
 import { contractorDepositHeldEmail, tradeDepositHeldEmail } from '../email_templates/depositHeld.js';
-import { verifyPayoutReady } from '../utils/payoutReadiness.js';
+import { verifyCanReceiveTransfers } from '../utils/payoutReadiness.js';
+import { verifyOveragePayment, OVERAGE_NOT_VERIFIED_MESSAGE } from '../utils/overagePayment.js';
+import { logStripeError } from '../utils/stripeErrors.js';
+
+// What the two sides are told when Stripe refuses a step of the payout. Stripe's
+// own error text goes to the server log only (see utils/stripeErrors.js) — these
+// sentences are also saved on the order and emailed.
+const TRANSFER_FAILED_FOR_CONTRACTOR = 'The payment provider could not send this payment to the trade professional. The work is approved and the amount is still owed — TradeLink will deliver it.';
+const TRANSFER_FAILED_FOR_TRADE      = 'Our payment provider could not deliver this payment to your wallet yet. It is still owed to you and will be delivered the next time you press Payout in your Wallet.';
+const CAPTURE_FAILED_FOR_CONTRACTOR  = 'The deposit could not be charged by the payment provider. The work is approved; the payment to the trade professional may be delayed.';
 
 const PLATFORM_FEE_PERCENT = parseFloat(process.env.STRIPE_PLATFORM_FEE_PERCENT ?? '0');
 
@@ -1804,8 +1813,13 @@ export async function updatePaymentApproval(req, res, next) {
 
     // ── OVERAGE CHECK (before order creation) ────────────────────────────────
     // Compare lockedSum against what REMAINS in the deposit after prior approvals.
-    let overagePiId = req.body.overagePiId ?? null;
+    // The id the contractor's browser says it paid with. NEVER trusted as-is —
+    // it only becomes `overagePiId` after verifyOveragePayment() confirms with
+    // Stripe that it is paid, for this contractor, for this job (see below).
+    const claimedOveragePiId = typeof req.body.overagePiId === 'string' ? req.body.overagePiId.trim() : null;
+    let overagePiId = null;
     let _depositMsgForCheck = null; // reused below in transfer section
+    let depositExpired = false;     // card hold lapsed — nothing left to capture
     if (status === 'approved' && lockedSum > 0) {
       _depositMsgForCheck = await Message.findOne({
         tradePro:   tradeId,
@@ -1815,7 +1829,28 @@ export async function updatePaymentApproval(req, res, next) {
         status:     'deposited',
       }).lean();
 
-      const depositHeld = _depositMsgForCheck?.min_deposit ?? 0;
+      // A card hold only lasts ~7 days. If it lapsed before this approval, Stripe
+      // has already cancelled the PaymentIntent and there is nothing to capture:
+      // treat the deposit as empty so the full amount is charged now (saved card,
+      // or the payment popup) and the trade pro is still paid.
+      const depositPiId = _depositMsgForCheck?.stripeDepositIntentId;
+      if (depositPiId) {
+        try {
+          const dpi = await stripe.paymentIntents.retrieve(depositPiId);
+          if (dpi.status === 'canceled') {
+            depositExpired = true;
+            console.log(`[updatePaymentApproval] ⚠️ deposit hold ${depositPiId} expired (canceled by Stripe) — charging the full amount instead`);
+            await Message.updateMany(
+              { stripeDepositIntentId: depositPiId, type: 'payment', status: 'deposited' },
+              { depositStatus: 'expired' }
+            );
+          }
+        } catch (err) {
+          console.error(`[updatePaymentApproval] could not check deposit hold ${depositPiId}: ${err.message}`);
+        }
+      }
+
+      const depositHeld = depositExpired ? 0 : (_depositMsgForCheck?.min_deposit ?? 0);
 
       // Sum all prior approved orders that drew from this deposit PI
       const priorOrders = await WorkHoursOrder.find({
@@ -1830,6 +1865,27 @@ export async function updatePaymentApproval(req, res, next) {
 
       console.log(`[updatePaymentApproval] deposit=$${depositHeld} transferredSoFar=$${transferredSoFar} remaining=$${remainingDeposit} lockedSum=$${lockedSum} overage=$${overageAmt}`);
 
+      // Every payment created for this approval is tied to THIS payment request,
+      // so it cannot be presented later for a different job.
+      const overageMetadata = { siteId: String(siteId), contractorId: String(req.userId), paymentRequestId: String(orderId) };
+
+      // The contractor's browser says the extra amount was paid in the popup —
+      // confirm that with Stripe before anything is approved. An unpaid,
+      // foreign, reused or made-up id stops here: no order, no approval.
+      if (overageAmt > 0 && claimedOveragePiId) {
+        const check = await verifyOveragePayment({
+          piId:             claimedOveragePiId,
+          contractorId:     req.userId,
+          siteId,
+          paymentRequestId: orderId,
+          amountCents:      Math.round(overageAmt * 100),
+        });
+        if (!check.ok) {
+          return res.status(402).json({ code: 'payment_not_verified', message: OVERAGE_NOT_VERIFIED_MESSAGE });
+        }
+        overagePiId = claimedOveragePiId;
+      }
+
       if (overageAmt > 0 && !overagePiId) {
         // Try to charge off-session using the contractor's saved payment method (no modal)
         const contractor = await Contractor.findById(req.userId).select('stripeCustomerId stripeDefaultPaymentMethod').lean();
@@ -1843,8 +1899,15 @@ export async function updatePaymentApproval(req, res, next) {
               confirm:          true,
               off_session:      true,
               description:      `TradeLink — Work overage for ${pendingMsg.tradePro.professionality}`,
-              metadata:         { siteId: String(siteId), contractorId: String(req.userId) },
+              metadata:         overageMetadata,
             });
+            // Only a completed charge counts. Anything else (still processing,
+            // needs the cardholder) is handled like a failed attempt: cancel it
+            // if possible and fall back to the popup.
+            if (offSessionPi.status !== 'succeeded') {
+              await stripe.paymentIntents.cancel(offSessionPi.id).catch(() => {});
+              throw new Error(`off-session payment not completed (status: ${offSessionPi.status})`);
+            }
             overagePiId = offSessionPi.id;
             console.log(`[updatePaymentApproval] ✅ off-session overage charge $${overageAmt} — PI ${overagePiId} status=${offSessionPi.status}`);
           } catch (offErr) {
@@ -1856,9 +1919,9 @@ export async function updatePaymentApproval(req, res, next) {
               customer:                  contractor.stripeCustomerId,
               automatic_payment_methods: { enabled: true },
               description:               `TradeLink — Work overage for ${pendingMsg.tradePro.professionality}`,
-              metadata:                  { siteId: String(siteId), contractorId: String(req.userId) },
+              metadata:                  overageMetadata,
             });
-            return res.status(402).json({ needsOverage: true, overageAmount: overageAmt, clientSecret: pi.client_secret, piId: pi.id });
+            return res.status(402).json({ needsOverage: true, overageAmount: overageAmt, clientSecret: pi.client_secret, piId: pi.id, reason: depositExpired ? 'deposit_expired' : 'overage' });
           }
         } else {
           // No saved PM — show modal
@@ -1867,9 +1930,9 @@ export async function updatePaymentApproval(req, res, next) {
             currency:                  'usd',
             automatic_payment_methods: { enabled: true },
             description:               `TradeLink — Work overage for ${pendingMsg.tradePro.professionality}`,
-            metadata:                  { siteId: String(siteId), contractorId: String(req.userId) },
+            metadata:                  overageMetadata,
           });
-          return res.status(402).json({ needsOverage: true, overageAmount: overageAmt, clientSecret: pi.client_secret, piId: pi.id });
+          return res.status(402).json({ needsOverage: true, overageAmount: overageAmt, clientSecret: pi.client_secret, piId: pi.id, reason: depositExpired ? 'deposit_expired' : 'overage' });
         }
       }
     }
@@ -1923,6 +1986,12 @@ export async function updatePaymentApproval(req, res, next) {
     const stripeAccountId = pendingMsg.tradePro?.stripeAccountId ?? null;
     let capturedPiId = null;
     let transferId   = null;
+    // Cents that Stripe actually accepted as transfers to the trade pro. The
+    // order is 'paid' only when this covers the whole payout — a job can be paid
+    // in two parts (deposit + extra payment) and one part can fail.
+    let transferredCents = 0;
+    let fullyPaid        = false;
+    let owedAmount       = 0;
     // Set when the payout could not be sent — drives the trade pro's
     // "check your bank account" prompt and suppresses receipt issuance.
     let payoutBlocked = null;
@@ -1947,7 +2016,7 @@ export async function updatePaymentApproval(req, res, next) {
 
       let sourceChargeId = null; // charge to use as source_transaction for transfer
 
-      if (depositMsg?.stripeDepositIntentId) {
+      if (depositMsg?.stripeDepositIntentId && !depositExpired) {
         try {
           const pi = await stripe.paymentIntents.retrieve(depositMsg.stripeDepositIntentId);
           console.log(`[updatePaymentApproval] deposit PI ${pi.id} status=${pi.status} authorizedCents=${pi.amount}`);
@@ -1984,14 +2053,14 @@ export async function updatePaymentApproval(req, res, next) {
             console.log(`[updatePaymentApproval] ⚠️ PI status=${pi.status} — cannot capture`);
           }
         } catch (err) {
-          console.error('[updatePaymentApproval] Stripe capture error:', err.message);
-          stripeWarnings.push({ stage: 'capture', message: err.message });
+          logStripeError('[updatePaymentApproval] deposit capture', err);
+          stripeWarnings.push({ stage: 'capture', message: CAPTURE_FAILED_FOR_CONTRACTOR });
         }
       }
 
       // ── Split transfer: deposit portion + overage portion ────────────────────
       // depositTransfer = what we can draw from the deposit charge (remaining, not full deposit)
-      const depositHeldAmt   = depositMsg?.min_deposit ?? 0;
+      const depositHeldAmt   = depositExpired ? 0 : (depositMsg?.min_deposit ?? 0);
       const priorApproved    = await WorkHoursOrder.find({
         site_id:               siteId,
         contractor_id:         req.userId,
@@ -2006,11 +2075,12 @@ export async function updatePaymentApproval(req, res, next) {
       const depositTransfer    = Math.min(payoutAmount, remaining);
       const overageTransfer    = parseFloat((payoutAmount - depositTransfer).toFixed(2));
 
-      // ── Verify the trade pro can actually be paid before moving money ───────
-      // Stripe accepts transfers into accounts that can't pay out, leaving the
-      // funds stuck in their balance with no error. Check first so a bad/absent
-      // bank account becomes an actionable message instead of silent limbo.
-      const readiness = await verifyPayoutReady(stripeAccountId);
+      // ── Verify the trade pro's wallet can receive the money ──────────────────
+      // Earnings collect in the pro's Stripe wallet account (no bank needed —
+      // they add one when they press "Payout"). Only an active transfers
+      // capability is required; otherwise the amount stays owed and is
+      // delivered from the Wallet page later (POST /trade/wallet/payout).
+      const readiness = await verifyCanReceiveTransfers(stripeAccountId);
       if (!readiness.ready) {
         payoutBlocked = readiness;
         console.log(`[updatePaymentApproval] ⚠️ payout blocked (${readiness.code}) — ${readiness.message}`);
@@ -2032,12 +2102,20 @@ export async function updatePaymentApproval(req, res, next) {
             metadata:           { orderId: String(newOrder._id), siteId: String(siteId) },
           });
           transferId = transfer.id;
+          transferredCents += Math.round(depositTransfer * 100);
           console.log(`[updatePaymentApproval] ✅ deposit transfer $${depositTransfer} → ${stripeAccountId} — transfer_id: ${transferId}`);
         } catch (err) {
-          console.error('[updatePaymentApproval] Stripe deposit transfer error:', err.message);
-          stripeWarnings.push({ stage: 'deposit_transfer', message: err.message });
-          payoutBlocked = { code: 'transfer_failed', message: err.message };
+          logStripeError('[updatePaymentApproval] deposit transfer', err);
+          stripeWarnings.push({ stage: 'deposit_transfer', message: TRANSFER_FAILED_FOR_CONTRACTOR });
+          payoutBlocked = { code: 'transfer_failed', message: TRANSFER_FAILED_FOR_TRADE };
         }
+      }
+
+      if (readiness.ready && depositTransfer > 0 && !sourceChargeId) {
+        stripeWarnings.push({
+          stage:   'deposit_unavailable',
+          message: 'The deposit could not be charged, so this payment was not sent to the trade professional yet. The work is approved and the amount is still owed.',
+        });
       }
 
       // Overage transfer from the extra PI the contractor just paid
@@ -2055,13 +2133,36 @@ export async function updatePaymentApproval(req, res, next) {
               metadata:           { orderId: String(newOrder._id), siteId: String(siteId) },
             });
             console.log(`[updatePaymentApproval] ✅ overage transfer $${overageTransfer} → ${stripeAccountId} — transfer_id: ${ovTr.id}`);
+            transferredCents += Math.round(overageTransfer * 100);
             if (!transferId) transferId = ovTr.id; // fallback if no deposit transfer
+          } else {
+            console.error(`[updatePaymentApproval] overage PI ${overagePiId} has no charge — overage part not transferred`);
           }
         } catch (err) {
-          console.error('[updatePaymentApproval] Stripe overage transfer error:', err.message);
-          stripeWarnings.push({ stage: 'overage_transfer', message: err.message });
-          payoutBlocked = payoutBlocked ?? { code: 'transfer_failed', message: err.message };
+          logStripeError('[updatePaymentApproval] overage transfer', err);
+          stripeWarnings.push({ stage: 'overage_transfer', message: TRANSFER_FAILED_FOR_CONTRACTOR });
+          payoutBlocked = payoutBlocked ?? { code: 'transfer_failed', message: TRANSFER_FAILED_FOR_TRADE };
         }
+      }
+
+      // ── Was the WHOLE payout delivered? ──────────────────────────────────────
+      // A transfer id only proves that one transfer went through. The job counts
+      // as paid when the transferred amount covers the payout. A part that did
+      // not go through stays owed and is delivered from the trade pro's Wallet
+      // (settleOwedTransfers) — it used to be written off as 'paid'.
+      const payoutCents = Math.round(payoutAmount * 100);
+      fullyPaid  = !!transferId && transferredCents >= payoutCents;
+      owedAmount = Math.max(0, payoutCents - transferredCents) / 100;
+
+      if (transferId && !fullyPaid) {
+        const sent = (transferredCents / 100).toFixed(2);
+        const partial = `Only $${sent} of the $${payoutAmount.toFixed(2)} payout could be sent. The remaining $${owedAmount.toFixed(2)} is still owed and will be delivered to the trade professional's wallet.`;
+        console.error(`[updatePaymentApproval] ⚠️ PARTIAL payout for order ${newOrder._id}: sent $${sent} of $${payoutAmount} — $${owedAmount} still owed`);
+        stripeWarnings.push({ stage: 'payout_incomplete', message: partial });
+        payoutBlocked = {
+          code:    'transfer_incomplete',
+          message: `$${sent} of your $${payoutAmount.toFixed(2)} was delivered to your wallet. The remaining $${owedAmount.toFixed(2)} could not be sent yet — it will be delivered the next time you press Payout in your Wallet.`,
+        };
       }
 
       // Store Stripe IDs + payment status on the order. Written unconditionally so
@@ -2069,13 +2170,15 @@ export async function updatePaymentApproval(req, res, next) {
       // blank and indistinguishable from one that was never charged at all.
       await WorkHoursOrder.findByIdAndUpdate(newOrder._id, {
         stripePaymentIntentId: capturedPiId,
+        stripeOveragePaymentIntentId: overagePiId ?? null,
         stripeTransferId:      transferId,
-        paymentStatus:         transferId ? 'paid' : (payoutBlocked ? 'failed' : 'pending'),
+        transferred_sum:       transferredCents / 100,
+        paymentStatus:         fullyPaid ? 'paid' : (payoutBlocked ? 'failed' : 'pending'),
         payment_sum:           payoutAmount,
         fee_sum:               feeDollars,
         receiptSent:           false,
-        payoutBlockedCode:     transferId ? null : (payoutBlocked?.code    ?? null),
-        payoutBlockedReason:   transferId ? null : (payoutBlocked?.message ?? null),
+        payoutBlockedCode:     fullyPaid ? null : (payoutBlocked?.code    ?? null),
+        payoutBlockedReason:   fullyPaid ? null : (payoutBlocked?.message ?? null),
       });
 
       // Receipts are proof that money moved, so they are issued ONLY once Stripe
@@ -2096,8 +2199,8 @@ export async function updatePaymentApproval(req, res, next) {
           ? new Date(newOrder.date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
           : '—';
 
-        // ── Payout did NOT settle: notices only, no receipts ────────────
-        if (!transferId) {
+        // ── Payout did NOT settle in full: notices only, no receipts ────
+        if (!fullyPaid) {
           const reasonMessage = payoutBlocked?.message
             ?? 'The payment provider has not confirmed the transfer yet.';
 
@@ -2117,7 +2220,8 @@ export async function updatePaymentApproval(req, res, next) {
             to:    tradeEmail,
             stage: 'trade_notice_email',
             build: () => tradePayoutBlockedEmail({
-              tradeName, siteName, displayDate, payoutAmount, reasonMessage,
+              // the part that is still owed (the whole payout when nothing was sent)
+              tradeName, siteName, displayDate, payoutAmount: owedAmount || payoutAmount, reasonMessage,
             }),
           }, stripeWarnings);
 
@@ -2145,7 +2249,7 @@ export async function updatePaymentApproval(req, res, next) {
         }
       } catch (emailErr) {
         console.error('[updatePaymentApproval] approval email failed:', emailErr.message);
-        stripeWarnings.push({ stage: 'approval_email', message: emailErr.message });
+        stripeWarnings.push({ stage: 'approval_email', message: 'An email about this approval could not be sent. The approval itself was saved.' });
       }
     }
 

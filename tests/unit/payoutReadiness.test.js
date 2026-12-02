@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterAll } from 'vitest';
 import { stripeMock } from '../mocks/stripe.js';
+import { verifyCanReceiveTransfers } from '../../utils/payoutReadiness.js';
 
 /**
  * `IS_TEST_MODE` is evaluated once at module load from STRIPE_SECRET_KEY, so the
@@ -79,7 +80,7 @@ describe('verifyPayoutReady — mode-independent behaviour', () => {
     expect(result.requirements).toEqual(['individual.ssn_last_4']);
   });
 
-  it('falls back to payouts_disabled and includes the disabled_reason', async () => {
+  it('falls back to payouts_disabled without showing Stripe\'s internal reason', async () => {
     const verifyPayoutReady = await loadUnderKey(LIVE);
     stripeMock.accounts.retrieve.mockResolvedValueOnce({
       payouts_enabled:   false,
@@ -91,7 +92,9 @@ describe('verifyPayoutReady — mode-independent behaviour', () => {
 
     expect(result).toMatchObject({ ready: false, code: 'payouts_disabled' });
     expect(result.requirements).toEqual(['individual.id_number']);
-    expect(result.message).toContain('requirements.pending_verification');
+    // Stripe's reason can be e.g. "rejected.fraud" — it is logged, not shown to the user
+    expect(result.message).toMatch(/payouts are currently disabled/i);
+    expect(result.message).not.toContain('requirements.pending_verification');
   });
 
   it('degrades to a blocked result — never a throw — when Stripe itself errors', async () => {
@@ -103,7 +106,9 @@ describe('verifyPayoutReady — mode-independent behaviour', () => {
     const result = await verifyPayoutReady('acct_gone');
 
     expect(result).toMatchObject({ ready: false, code: 'stripe_error' });
-    expect(result.message).toContain('No such account: acct_gone');
+    // The message is shown to users and emailed — Stripe's own text stays in the log
+    expect(result.message).toMatch(/could not confirm your bank details/i);
+    expect(result.message).not.toContain('acct_gone');
   });
 });
 
@@ -186,5 +191,28 @@ describe('verifyPayoutReady — unverified bank under a TEST key', () => {
     });
 
     expect((await verifyPayoutReady('acct_1')).ready).toBe(false);
+  });
+});
+
+// ── Wallet model: transfers into the pro's account need no bank ───────────────
+
+describe('verifyCanReceiveTransfers', () => {
+  it('is ready when the transfers capability is active, even with no bank', async () => {
+    stripeMock.accounts.retrieve.mockResolvedValueOnce({ id: 'acct_w', payouts_enabled: false, capabilities: { transfers: 'active' }, external_accounts: { data: [] } });
+    expect(await verifyCanReceiveTransfers('acct_w')).toEqual({ ready: true });
+  });
+
+  it('blocks with no_account when the pro has no wallet', async () => {
+    expect(await verifyCanReceiveTransfers(null)).toMatchObject({ ready: false, code: 'no_account' });
+  });
+
+  it('blocks with wallet_restricted when Stripe has not enabled transfers', async () => {
+    stripeMock.accounts.retrieve.mockResolvedValueOnce({ id: 'acct_w', capabilities: { transfers: 'inactive' } });
+    expect(await verifyCanReceiveTransfers('acct_w')).toMatchObject({ ready: false, code: 'wallet_restricted' });
+  });
+
+  it('reports stripe_error when Stripe cannot be reached', async () => {
+    stripeMock.accounts.retrieve.mockRejectedValueOnce(new Error('timeout'));
+    expect(await verifyCanReceiveTransfers('acct_w')).toMatchObject({ ready: false, code: 'stripe_error' });
   });
 });

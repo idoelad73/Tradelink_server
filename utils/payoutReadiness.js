@@ -1,4 +1,5 @@
 import stripe from './stripe.js';
+import { logStripeError } from './stripeErrors.js';
 
 // Test mode is inferred from the secret key rather than account.livemode, which
 // isn't guaranteed to be present on every retrieve response.
@@ -78,19 +79,59 @@ export async function verifyPayoutReady(stripeAccountId) {
       };
     }
 
+    // Stripe's internal reason (it can be e.g. "rejected.fraud") is logged, not shown
+    if (disabledReason) console.warn(`[payoutReadiness] ${stripeAccountId} payouts disabled: ${disabledReason}`);
     return {
       code:         'payouts_disabled',
       ready:        false,
       requirements: currentlyDue,
       message:      disabledReason
-        ? `Payouts are currently disabled on your account (${disabledReason}). Please complete your bank verification.`
+        ? 'Payouts are currently disabled on your account. Please complete your bank verification.'
         : 'Payouts are not enabled on your account yet. Please complete your bank verification.',
     };
   } catch (err) {
+    // Stripe's own text stays in the log — it is not for the trade pro or the contractor
+    logStripeError(`payout readiness check for ${stripeAccountId}`, err);
     return {
       code:    'stripe_error',
       ready:   false,
-      message: `We could not confirm your bank details with our payment provider (${err.message}). Please check your bank account.`,
+      message: 'We could not confirm your bank details with our payment provider. Please check your bank account.',
+    };
+  }
+}
+
+/**
+ * Wallet model: can job money be TRANSFERRED into the trade pro's Stripe account?
+ *
+ * Trade pros collect earnings in their own Stripe account and add a bank only
+ * when they press "Payout" in the wallet — so no bank is needed here, only an
+ * active `transfers` capability (Stripe grants it at creation without SSN/bank).
+ *
+ * @returns {{ ready: boolean, code?: string, message?: string }}
+ */
+export async function verifyCanReceiveTransfers(stripeAccountId) {
+  if (!stripeAccountId) {
+    return {
+      code:    'no_account',
+      ready:   false,
+      message: 'No TradeLink wallet is set up yet. Open your Wallet to set it up and collect this payment.',
+    };
+  }
+  try {
+    const account  = await stripe.accounts.retrieve(stripeAccountId);
+    const transfers = account.capabilities?.transfers;
+    if (transfers === 'active') return { ready: true };
+    return {
+      code:    'wallet_restricted',
+      ready:   false,
+      message: `Your wallet can't receive payments right now (status: ${transfers ?? 'unknown'}). Open your Wallet to see what Stripe needs.`,
+    };
+  } catch (err) {
+    logStripeError(`wallet transfer check for ${stripeAccountId}`, err);
+    return {
+      code:    'stripe_error',
+      ready:   false,
+      message: 'We could not reach our payment provider to deliver this payment. It is still owed to you.',
     };
   }
 }

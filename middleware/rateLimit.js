@@ -26,6 +26,20 @@ export const authLimiter = rateLimit({
   message:  { success: false, message: 'Too many attempts — please try again in a few minutes.' },
 });
 
+// Wallet payout / bank change: the request that can move a trade pro's money and
+// that checks their password. Counted per ACCOUNT (not per IP — an attacker with
+// a stolen session can rotate IPs), and only failed requests count, so a real
+// payout never uses up the allowance but password guessing does. Mount after
+// `protect` so req.userId is set.
+export const walletLimiter = rateLimit({
+  ...base,
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  limit:    10,
+  skipSuccessfulRequests: true,
+  keyGenerator: (req) => `wallet:${req.userId}`,
+  message:  { success: false, code: 'too_many_attempts', message: 'Too many attempts — please try again in a few minutes.' },
+});
+
 // Forgot / reset password: stricter. Each forgot-password sends a real email, so
 // this also caps reset-link flooding and inbox bombing of a target address.
 export const passwordResetLimiter = rateLimit({

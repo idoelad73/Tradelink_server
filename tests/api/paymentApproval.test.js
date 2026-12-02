@@ -144,7 +144,7 @@ describe('PATCH /api/contractor/payment-approvals/:orderId', () => {
   describe('when the payout is blocked', () => {
     let pending;
     beforeEach(async () => {
-      // No connected account at all — verifyPayoutReady short-circuits to no_account.
+      // No wallet account at all — verifyCanReceiveTransfers short-circuits to no_account.
       pending = await setupScenario({ tradeOverrides: { stripeAccountId: null, stripeOnboarded: false } });
     });
 
@@ -172,7 +172,7 @@ describe('PATCH /api/contractor/payment-approvals/:orderId', () => {
         fee_sum:           FEE,
       });
       expect(order.stripeTransferId).toBeNull();
-      expect(order.payoutBlockedReason).toMatch(/bank details/i);
+      expect(order.payoutBlockedReason).toMatch(/wallet/i);
     });
 
     it('issues no receipt and burns no receipt number', async () => {
@@ -227,9 +227,14 @@ describe('PATCH /api/contractor/payment-approvals/:orderId', () => {
       expect(res.status).toBe(200);
       const order = await WorkHoursOrder.findOne({ trade_id: trade._id }).lean();
       expect(order).toMatchObject({ paymentStatus: 'failed', payoutBlockedCode: 'transfer_failed' });
-      expect(order.payoutBlockedReason).toContain('Insufficient funds');
+      // The reason is shown to the trade pro and emailed — it explains, in our
+      // own words, and never repeats Stripe's error text.
+      expect(order.payoutBlockedReason).toMatch(/still owed to you/i);
+      expect(order.payoutBlockedReason).not.toContain('Insufficient funds');
 
-      expect(res.body.warnings.some(w => w.stage === 'deposit_transfer')).toBe(true);
+      const warning = res.body.warnings.find(w => w.stage === 'deposit_transfer');
+      expect(warning.message).toMatch(/still owed/i);
+      expect(JSON.stringify(res.body)).not.toContain('Insufficient funds');
       // No money moved ⇒ no receipt.
       expect(await Receipt.countDocuments()).toBe(0);
     });

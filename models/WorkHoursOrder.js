@@ -62,6 +62,7 @@ const workHoursOrderSchema = new Schema(
     // ── Stripe payment tracking ──────────────────────────────────────────────
     stripePaymentIntentId: { type: String, default: null }, // deposit PI that was captured
     stripeTransferId:      { type: String, default: null }, // transfer to trade pro's account
+    stripeOveragePaymentIntentId: { type: String, default: null }, // extra charge above the deposit (or full charge when the hold expired)
     paymentStatus: {
       type:    String,
       enum:    ['unpaid', 'pending', 'paid', 'failed'],
@@ -69,6 +70,11 @@ const workHoursOrderSchema = new Schema(
     },
     // Set when payment succeeds (webhook):
     payment_sum: { type: Number, default: null }, // amount TradePro receives (order_sum - fee)
+    // How much of payment_sum has ACTUALLY been transferred to the trade pro so
+    // far. An order is 'paid' only when this reaches payment_sum — one transfer
+    // succeeding (e.g. the deposit part) is not the same as the job being paid.
+    // null = record from before this field existed (see utils/orderPayout.js).
+    transferred_sum: { type: Number, default: null },
     fee_sum:     { type: Number, default: null }, // platform commission amount
     receiptSent: { type: Boolean, default: false }, // true once receipt email sent to contractor
     // Why a payout could not be sent (bank not connected / unverified / Stripe

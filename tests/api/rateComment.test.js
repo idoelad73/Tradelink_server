@@ -17,7 +17,7 @@ import {
 const trade = (over = {}) => ({
   name: 'Painter', assigned: false,
   budgetType: 'amount', maxAmount: 500, workers_no: 2,
-  requiredDate: '2026-12-01',
+  requiredDate: '2099-12-01',
   ...over,
 });
 
@@ -89,7 +89,7 @@ describe('rateComment — contractor write path', () => {
     // The whitelist must still carry everything else through.
     expect(saved.tradesNeeded[0].maxAmount).toBe(500);
     expect(saved.tradesNeeded[0].workers_no).toBe(2);
-    expect(saved.tradesNeeded[0].requiredDate).toBe('2026-12-01');
+    expect(saved.tradesNeeded[0].requiredDate).toBe('2099-12-01');
   });
 
   it('accepts a plain string trade array without crashing', async () => {

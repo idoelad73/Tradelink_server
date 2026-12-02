@@ -13,6 +13,10 @@ const tradeProSchema = new Schema(
     password:        { type: String, required: true, select: false },
     phone:           { type: String, required: true },
     address:         { type: String, required: true },
+    // Optional structured address parts (the street line stays in `address`)
+    city:            { type: String, trim: true, default: '' },
+    state:           { type: String, trim: true, default: '' },
+    zip:             { type: String, trim: true, default: '' },
     professionality: { type: String, required: true },
     // How the pro works — optional, chosen at registration
     employmentType:  { type: String, enum: [...EMPLOYMENT_TYPES, null], default: null },
@@ -25,6 +29,13 @@ const tradeProSchema = new Schema(
     cv:           { type: String, default: null }, // Cloudinary URL
 
     locationConsent: { type: Boolean, default: false },
+    // Browser GPS, when sharing is on — informational only. Search uses `location`,
+    // which is always the geocoded registered address.
+    lastSeenLocation: {
+      lat: { type: Number, default: null },
+      lng: { type: Number, default: null },
+      at:  { type: Date,   default: null },
+    },
     location: {
       type:        { type: String, enum: ['Point'], default: 'Point' },
       // Use 0.0 literals so MongoDB stores Double (float64), not Int32
@@ -67,8 +78,8 @@ const tradeProSchema = new Schema(
     gradeCount: { type: Number, default: 0    },  // total number of grades received
 
     // ── Stripe Connect — store only Stripe IDs, never card data ─
-    stripeAccountId: { type: String,  default: null  }, // Express connected account
-    stripeOnboarded: { type: Boolean, default: false }, // true after charges_enabled
+    stripeAccountId: { type: String,  default: null  }, // Stripe wallet (Custom connected account)
+    stripeOnboarded: { type: Boolean, default: false }, // true once a payout bank is attached
 
     // ── Session tracking ─────────────────────────────────────
     isLoggedIn:           { type: Boolean, default: false },

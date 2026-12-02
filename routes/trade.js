@@ -2,7 +2,8 @@ import { Router } from 'express';
 import { protect, restrictTo } from '../middleware/auth.js';
 import { photoUpload, handleUploadError } from '../middleware/upload.js';
 import { getMe, updateMe, updateSchedule, updateLocation, approveBooking, getMessages, getScheduleBookings, approveMessage, findJobs, applyToJob, requestReschedule, removeBooking, getMyOrders, getMyReceipts, getReceiptFilters, getApprovedOrderDates, checkWorkLog, getDepositStatus, getDepositedRequests, submitWorkLog, getPaymentApprovedCount, getPaymentApproved, getPayoutBlocked, getGradableContractors, uploadContractorGradePhoto, submitContractorGrade, getContractorReviews, updateWorkingHours, addPortfolioPhoto, deletePortfolioPhoto } from '../controllers/tradeController.js';
-import { createOnboardingLink, completeOnboarding, getStripeStatus } from '../controllers/tradeStripeController.js';
+import { getWallet, requestPayout, createVerificationLink } from '../controllers/tradeWalletController.js';
+import { walletLimiter } from '../middleware/rateLimit.js';
 
 const router = Router();
 
@@ -49,9 +50,10 @@ router.post('/contractor-grades/photo',                gradeUpload.single('photo
 router.post('/contractor-grades',                      submitContractorGrade);
 router.get ('/contractor-grades/:contractorId/reviews', getContractorReviews);
 
-// ── Stripe Connect onboarding ────────────────────────────────────────────────
-router.get ('/stripe/status',            getStripeStatus);
-router.post('/stripe/onboard',           createOnboardingLink);
-router.post('/stripe/onboard/complete',  completeOnboarding);
+// ── Wallet: earnings collect in the pro's Stripe account; manual payout to bank ─
+router.get ('/wallet',         getWallet);
+router.post('/wallet/payout',  walletLimiter, requestPayout);
+// Identity details Stripe asks for — opens Stripe's own hosted page (password required)
+router.post('/wallet/verify-link', walletLimiter, createVerificationLink);
 
 export default router;

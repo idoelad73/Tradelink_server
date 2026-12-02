@@ -272,7 +272,9 @@ export async function handleWebhook(req, res) {
       // ── Stripe Custom account verification complete ───────────────────────
       case 'account.updated': {
         const acct = event.data.object;
-        if (acct.charges_enabled && acct.details_submitted) {
+        // Wallet accounts are transfers-only (never charges_enabled): "onboarded"
+        // means a bank is attached and payouts work.
+        if (acct.payouts_enabled || (acct.charges_enabled && acct.details_submitted)) {
           const updated = await TradePro.findOneAndUpdate(
             { stripeAccountId: acct.id, stripeOnboarded: false },
             { stripeOnboarded: true },

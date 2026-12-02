@@ -37,7 +37,8 @@ const messageSchema = new Schema(
     stripeDepositIntentId: { type: String, default: null },
     depositStatus: {
       type:    String,
-      enum:    ['pending', 'held', 'captured', 'released'],
+      // 'expired' — the card hold lapsed (~7 days) before the work was approved
+      enum:    ['pending', 'held', 'captured', 'released', 'expired'],
       default: null,
     },
 
