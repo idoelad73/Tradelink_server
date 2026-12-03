@@ -7,6 +7,7 @@ import Contractor from '../models/Contractor.js';
 import { uploadPhoto, uploadDocument } from '../utils/cloudinary.js';
 import { ensureTradeStripeAccount } from '../utils/tradeStripeAccount.js';
 import { locateByAddress, usesLiveGps } from '../utils/tradeProLocation.js';
+import { validHourlyRate } from '../utils/hourlyRate.js';
 import { sendMail } from '../utils/mailer.js';
 import { validatePassword } from '../utils/passwordPolicy.js';
 
@@ -116,9 +117,19 @@ export async function registerTrade(req, res, next) {
     const pw = validatePassword(password);
     if (!pw.ok) return res.status(400).json({ message: pw.message });
 
-    // Optional: 'self_employed' | 'subcontractor' — empty means not specified
-    if (employmentType && !EMPLOYMENT_TYPES.includes(employmentType)) {
-      return res.status(400).json({ message: 'Employment type must be "self_employed" or "subcontractor".' });
+    // Hourly rate is required — bookings, deposits and pay are all calculated from it
+    if (!validHourlyRate(hourlyRate)) {
+      return res.status(400).json({ code: 'hourly_rate_required', message: 'Please enter your hourly rate (a number above $0).' });
+    }
+
+    // Work type is required: 'self_employed' | 'subcontractor'
+    if (!EMPLOYMENT_TYPES.includes(employmentType)) {
+      return res.status(400).json({ code: 'work_type_required', message: 'Please choose your work type: "self_employed" or "subcontractor".' });
+    }
+
+    // ZIP is required (it places the pro on the map); street, city and state are optional
+    if (!/^\d{5}(-\d{4})?$/.test(String(zip ?? '').trim())) {
+      return res.status(400).json({ code: 'zip_required', message: 'Please enter a valid 5-digit ZIP code.' });
     }
 
     if (await emailInUse(email)) {
@@ -155,11 +166,11 @@ export async function registerTrade(req, res, next) {
     }
 
     const user = await TradePro.create({
-      fullName, email, password, phone, address,
-      city: city || '', state: (state || '').toUpperCase(), zip: zip || '',
+      fullName, email, password, phone, address: address || '',
+      city: city || '', state: (state || '').toUpperCase(), zip: String(zip).trim(),
       professionality,
-      employmentType: employmentType || null,
-      hourlyRate: hourlyRate ? parseFloat(hourlyRate) : null,
+      employmentType,
+      hourlyRate: parseFloat(hourlyRate),
       photo, licenseDoc, insuranceDoc, cv,
       locationConsent: consent,
       location: {

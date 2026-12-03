@@ -12,7 +12,7 @@ const tradeProSchema = new Schema(
     email:           { type: String, required: true, unique: true, lowercase: true, trim: true },
     password:        { type: String, required: true, select: false },
     phone:           { type: String, required: true },
-    address:         { type: String, required: true },
+    address:         { type: String, default: '' },   // street — optional; ZIP is required at registration
     // Optional structured address parts (the street line stays in `address`)
     city:            { type: String, trim: true, default: '' },
     state:           { type: String, trim: true, default: '' },

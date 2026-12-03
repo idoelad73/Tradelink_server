@@ -19,7 +19,7 @@ const register = (extra = {}) => {
     .field('city',            'New York')
     .field('state',           'ny')
     .field('zip',             '10040')
-    .field('professionality', 'Electrician');
+    .field('professionality', 'Electrician').field('hourlyRate', '50').field('employmentType', 'self_employed');
   for (const [k, v] of Object.entries(extra)) req = req.field(k, v);
   return req.then((res) => ({ res, email }));
 };

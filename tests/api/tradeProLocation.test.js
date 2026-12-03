@@ -20,7 +20,7 @@ const register = (extra = {}) => {
   let req = request(app).post('/api/auth/register/trade')
     .field('fullName', 'Wallet Test').field('email', email).field('password', 'Abcdefg!')
     .field('phone', '5550200').field('address', '175 Fifth Avenue').field('city', 'New York')
-    .field('state', 'NY').field('zip', '10010').field('professionality', 'Painter');
+    .field('state', 'NY').field('zip', '10010').field('professionality', 'Painter').field('hourlyRate', '50').field('employmentType', 'self_employed');
   for (const [k, v] of Object.entries(extra)) req = req.field(k, v);
   return req.then((res) => ({ res, email }));
 };

@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import Contractor from '../models/Contractor.js';
 import Site, { findDuplicateTradeName } from '../models/Site.js';
 import { exactCaseInsensitive } from '../utils/escapeRegex.js';
@@ -67,6 +68,8 @@ import stripe from '../utils/stripe.js';
 import { contractorApprovalPendingEmail, tradePayoutBlockedEmail } from '../email_templates/approvalNotice.js';
 import { contractorDepositHeldEmail, tradeDepositHeldEmail } from '../email_templates/depositHeld.js';
 import { verifyCanReceiveTransfers } from '../utils/payoutReadiness.js';
+import { validHourlyRate, NO_RATE_MESSAGE } from '../utils/hourlyRate.js';
+import { validJobHours, findTradeWithoutHours, HOURS_REQUIRED_MESSAGE, NO_HOURS_MESSAGE } from '../utils/jobHours.js';
 import { verifyOveragePayment, OVERAGE_NOT_VERIFIED_MESSAGE } from '../utils/overagePayment.js';
 import { logStripeError } from '../utils/stripeErrors.js';
 
@@ -132,6 +135,12 @@ export async function createSite(req, res, next) {
     }
 
     const tradesArr = tradesNeeded ? normalizeTrades(tradesNeeded) : [];
+
+    // Every trade needs its job hours — the deposit is workers × rate × hours.
+    const noHours = findTradeWithoutHours(tradesArr);
+    if (noHours !== null) {
+      return res.status(400).json({ code: 'job_hours_required', tradeName: noHours, message: HOURS_REQUIRED_MESSAGE(noHours) });
+    }
 
     // Create the site document
     const site = await Site.create({
@@ -212,7 +221,19 @@ export async function updateSite(req, res, next) {
     if (type         !== undefined) updates.type    = type;
     if (notes        !== undefined) updates.notes   = notes;
     if (status       !== undefined) updates.status  = status;
-    if (tradesNeeded !== undefined) updates.tradesNeeded = normalizeTrades(tradesNeeded);
+    if (tradesNeeded !== undefined) {
+      updates.tradesNeeded = normalizeTrades(tradesNeeded);
+
+      // Every new or edited trade needs its job hours (deposit = workers × rate
+      // × hours). A trade that was saved without hours before this rule and is
+      // sent back unchanged is let through — see utils/jobHours.js.
+      const before = await Site.findOne({ _id: req.params.id, contractor: req.userId }).select('tradesNeeded').lean();
+      if (!before) return res.status(404).json({ message: 'Site not found' });
+      const noHours = findTradeWithoutHours(updates.tradesNeeded, before.tradesNeeded);
+      if (noHours !== null) {
+        return res.status(400).json({ code: 'job_hours_required', tradeName: noHours, message: HOURS_REQUIRED_MESSAGE(noHours) });
+      }
+    }
 
     // ZIP / city / address changed — re-geocode so location.coordinates doesn't go stale.
     // A ZIP/city-only edit keeps the stored street address, so the exact
@@ -361,12 +382,21 @@ export async function getWorkersLeft(req, res, next) {
     const site = await Site.findById(siteId).select('tradesNeeded').lean();
     if (!site) return res.status(404).json({ message: 'Site not found' });
 
-    const tradeEntry    = site.tradesNeeded?.find((t) => t.name === tradeName);
-    const workersNeeded = tradeEntry?.workers_no ?? 0;
+    const tradeEntry    = site.tradesNeeded?.find((t) => t.name?.toLowerCase() === String(tradeName).toLowerCase());
+    const workersNeeded = tradeEntry?.workers_no ?? null;
 
     // workers_no is a fixed total — remaining slots are computed live against
     // everyone already approved for this site+trade.
     const alreadyApproved = await getWorkersCommitted(siteId, tradeName);
+
+    // No workers number on the trade = no limit, exactly as askAvailability and
+    // the three approval handlers treat it. It used to be read as 0 here, so
+    // every search card for such a trade said "Slots Full" and no trade pro
+    // could be contacted.
+    if (workersNeeded == null) {
+      return res.json({ workersNeeded: null, workersOffered: alreadyApproved, workersLeft: null, isFull: false });
+    }
+
     const workersLeft = Math.max(0, workersNeeded - alreadyApproved);
     res.json({ workersNeeded, workersOffered: alreadyApproved, workersLeft, isFull: workersLeft <= 0 });
   } catch (err) {
@@ -379,13 +409,19 @@ export async function getWorkersLeft(req, res, next) {
 export async function askAvailability(req, res, next) {
   try {
     const { date, siteName, siteAddress = '', lang = 'en', siteId,
-            tradeName = '', workersOffered: rawWorkers, totalHours: rawHours } = req.body;
+            tradeName = '', workersOffered: rawWorkers, totalHours: rawHours, sourceSiteId } = req.body;
     // For direct search (no site) the contractor specifies workers+hours upfront;
     // for site-based requests the trade pro determines workers via the site slot.
     const workersOffered = siteId ? 1 : Math.max(1, parseInt(rawWorkers) || 1);
     const totalHours     = (!siteId && rawHours) ? parseFloat(rawHours) : null;
     console.log(`[askAvailability] date=${date} siteId=${siteId||'(direct)'} workersOffered=${workersOffered} totalHours=${totalHours}`);
     if (!date) return res.status(400).json({ message: 'date is required' });
+
+    // Direct (no-project) request: the hours come from the contractor here and
+    // nowhere else. Without them the deposit can never be calculated.
+    if (!siteId && !validJobHours(totalHours)) {
+      return res.status(400).json({ code: 'job_hours_required', message: 'Enter the number of job hours for this request. The hours are needed to calculate the deposit.' });
+    }
 
     // ── Check worker slots before doing anything else ─────────────────────
     // workers_no is a fixed total set by the contractor — remaining capacity
@@ -424,10 +460,19 @@ export async function askAvailability(req, res, next) {
       }
     }
 
+    // Direct request: remember the project it was searched from — only one of
+    // THIS contractor's own projects is accepted
+    let sourceSite = null;
+    if (!siteId && sourceSiteId && mongoose.isValidObjectId(sourceSiteId)) {
+      const own = await Site.exists({ _id: sourceSiteId, contractor: req.userId });
+      if (own) sourceSite = own._id;
+    }
+
     // Create message record + increment counter (site is optional for direct searches)
     await Message.create({
       tradePro:       req.params.tradeId,
       site:           siteId || null,
+      sourceSite,
       contractor:     req.userId,
       requestedDate:  date,
       tradeName,
@@ -702,6 +747,14 @@ export async function approveWorkerOffer(req, res, next) {
 
     if (!msg) return res.status(404).json({ message: 'Worker offer not found' });
 
+    // No hourly rate → the deposit (workers × rate × hours) and the job's pay
+    // can't be calculated. Approving anyway left the booking without a deposit:
+    // the contractor was never asked to pay one, while the trade pro was warned
+    // that it was missing.
+    if (!validHourlyRate(msg.tradePro?.hourlyRate)) {
+      return res.status(409).json({ code: 'no_hourly_rate', message: NO_RATE_MESSAGE(msg.tradePro?.fullName) });
+    }
+
     const tradeSlot = msg.site?.tradesNeeded?.find(
       (t) => t.name?.toLowerCase() === (msg.tradeName || msg.tradePro?.professionality || '').toLowerCase()
     );
@@ -710,6 +763,17 @@ export async function approveWorkerOffer(req, res, next) {
     const workersOffered = msg.workersOffered ?? 1;
     const totalHours     = tradeSlot?.totalHours ?? msg.totalHours ?? null;
     const hourlyRate     = msg.tradePro?.hourlyRate ?? null;
+
+    // No job hours → same dead end as no hourly rate: no deposit amount, the
+    // contractor is never asked for it and the trade pro's clock stays locked.
+    if (!validJobHours(totalHours)) {
+      return res.status(409).json({
+        code:      'no_job_hours',
+        siteId:    msg.site?._id ? String(msg.site._id) : null,
+        tradeName: tradeSlot?.name || professionality || '',
+        message:   NO_HOURS_MESSAGE(tradeSlot?.name || professionality, { direct: !msg.site }),
+      });
+    }
 
     const minDeposit = (hourlyRate && totalHours)
       ? parseFloat((workersOffered * hourlyRate * totalHours).toFixed(2))
@@ -866,9 +930,28 @@ export async function approveApplication(req, res, next) {
 
     if (app.status === 'accepted') return res.json({ message: 'Already approved' });
 
+    // No hourly rate → the deposit (workers × rate × hours) and the job's pay
+    // can't be calculated. Approving anyway left the booking without a deposit:
+    // the contractor was never asked to pay one, while the trade pro was warned
+    // that it was missing.
+    if (!validHourlyRate(app.tradePro?.hourlyRate)) {
+      return res.status(409).json({ code: 'no_hourly_rate', message: NO_RATE_MESSAGE(app.tradePro?.fullName) });
+    }
+
     const tradeSlot = app.site.tradesNeeded?.find(
       (t) => t.name?.toLowerCase() === app.tradePro.professionality?.toLowerCase()
     );
+
+    // No job hours → same dead end as no hourly rate: no deposit amount, the
+    // contractor is never asked for it and the trade pro's clock stays locked.
+    if (!validJobHours(tradeSlot?.totalHours)) {
+      return res.status(409).json({
+        code:      'no_job_hours',
+        siteId:    String(app.site._id),
+        tradeName: tradeSlot?.name || app.tradePro.professionality || '',
+        message:   NO_HOURS_MESSAGE(tradeSlot?.name || app.tradePro.professionality),
+      });
+    }
 
     // A trade pro can bring multiple workers, and different trade pros can
     // split one slot's need between them — but the total approved across
@@ -987,9 +1070,28 @@ export async function approveAvailabilityRequest(req, res, next) {
     if (String(msg.site.contractor) !== String(req.userId))
       return res.status(403).json({ message: 'Not authorized' });
 
+    // No hourly rate → the deposit (workers × rate × hours) and the job's pay
+    // can't be calculated. Approving anyway left the booking without a deposit:
+    // the contractor was never asked to pay one, while the trade pro was warned
+    // that it was missing.
+    if (!validHourlyRate(msg.tradePro?.hourlyRate)) {
+      return res.status(409).json({ code: 'no_hourly_rate', message: NO_RATE_MESSAGE(msg.tradePro?.fullName) });
+    }
+
     const tradeSlot = msg.site.tradesNeeded?.find(
       (t) => t.name?.toLowerCase() === msg.tradePro.professionality?.toLowerCase()
     );
+
+    // No job hours → same dead end as no hourly rate: no deposit amount, the
+    // contractor is never asked for it and the trade pro's clock stays locked.
+    if (!validJobHours(tradeSlot?.totalHours)) {
+      return res.status(409).json({
+        code:      'no_job_hours',
+        siteId:    String(msg.site._id),
+        tradeName: tradeSlot?.name || msg.tradePro.professionality || '',
+        message:   NO_HOURS_MESSAGE(tradeSlot?.name || msg.tradePro.professionality),
+      });
+    }
 
     const finalDate = msg.requestedDate || null;
 
@@ -1152,6 +1254,44 @@ export async function getSiteDepositSummary(req, res, next) {
 // and got stuck. Grouped by site (site-based flow) or by message (direct search).
 export async function getPendingDeposits(req, res, next) {
   try {
+    // Repair bookings approved while the deposit couldn't be calculated (the
+    // trade pro had no hourly rate yet): now that the rate may be set, work the
+    // deposit out and save it, so the contractor is asked for it below.
+    const unpriced = await Message.find({
+      contractor:    req.userId,
+      type:          { $in: ['approval', 'worker_offer'] },
+      status:        'approved',
+      depositStatus: { $ne: 'held' },
+      $or: [{ min_deposit: null }, { min_deposit: { $lte: 0 } }],
+    })
+      .populate('tradePro', 'fullName professionality hourlyRate')
+      .populate('site', 'name tradesNeeded');
+    // Bookings that still can't be priced because the project's trade has no
+    // job hours — the contractor is asked to add them (Manage Trade); the next
+    // call here then prices the booking and asks for the deposit.
+    const needsHours = [];
+    for (const m of unpriced) {
+      const tradeName = m.tradeName || m.tradePro?.professionality || '';
+      const slot  = m.site?.tradesNeeded?.find(
+        (t) => t.name?.toLowerCase() === tradeName.toLowerCase()
+      );
+      const rate  = m.tradePro?.hourlyRate;
+      const hours = slot?.totalHours ?? m.totalHours ?? null;
+      if (validHourlyRate(rate) && hours > 0) {
+        m.min_deposit = parseFloat(((m.workersOffered ?? 1) * rate * hours).toFixed(2));
+        await m.save();
+        console.log(`[pendingDeposits] priced booking ${m._id} → deposit $${m.min_deposit}`);
+      } else if (!validJobHours(hours) && m.site?._id && slot) {
+        needsHours.push({
+          messageId:    String(m._id),
+          siteId:       String(m.site._id),
+          siteName:     m.site.name || '',
+          tradeName:    slot.name,
+          tradeProName: m.tradePro?.fullName || '—',
+        });
+      }
+    }
+
     const messages = await Message.find({
       contractor:    req.userId,
       type:          { $in: ['approval', 'worker_offer'] },
@@ -1197,7 +1337,7 @@ export async function getPendingDeposits(req, res, next) {
       group.total = parseFloat((group.total + (msg.min_deposit ?? 0)).toFixed(2));
     }
 
-    res.json({ pending: [...groups.values()] });
+    res.json({ pending: [...groups.values()], needsHours });
   } catch (err) {
     next(err);
   }

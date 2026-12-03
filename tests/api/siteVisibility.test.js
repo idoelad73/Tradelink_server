@@ -19,7 +19,7 @@ const NAME   = 'Smith Family Residence';
 const STREET = '1048 5th Avenue';
 const LABEL  = 'New York · 10028';
 
-const privateSite = (contractor, tradesNeeded = [{ name: 'Painter', assigned: false, workers_no: 2 }]) =>
+const privateSite = (contractor, tradesNeeded = [{ name: 'Painter', assigned: false, workers_no: 2, budgetType: 'hours', totalHours: 8 }]) =>
   Site.create({
     contractor: contractor._id, type: 'residential', name: NAME,
     address: `${STREET}, New York, NY 10028`, zip: '10028', city: 'New York', tradesNeeded,

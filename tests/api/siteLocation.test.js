@@ -16,7 +16,7 @@ import { createContractor, createTradePro, createSite, createAdmin, asContractor
 const post = (contractor, fields) => {
   const req = request(app).post('/api/contractor/sites').set(asContractor(contractor))
     .field('name', 'Neue Galerie').field('type', 'residential')
-    .field('tradesNeeded', JSON.stringify(['Painter']));
+    .field('tradesNeeded', JSON.stringify([{ name: 'Painter', budgetType: 'hours', totalHours: 8 }]));
   for (const [k, v] of Object.entries(fields)) req.field(k, v);
   return req;
 };

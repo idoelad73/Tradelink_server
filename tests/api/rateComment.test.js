@@ -16,8 +16,15 @@ import {
 
 const trade = (over = {}) => ({
   name: 'Painter', assigned: false,
-  budgetType: 'amount', maxAmount: 500, workers_no: 2,
+  budgetType: 'amount', maxAmount: 500, totalHours: 8, workers_no: 2,
   requiredDate: '2099-12-01',
+  ...over,
+});
+
+// A trade saved before job hours became mandatory (see jobHoursRequired.test.js)
+const legacyTrade = (over = {}) => ({
+  name: 'Painter', assigned: false,
+  budgetType: null, maxAmount: null, totalHours: null, workers_no: null,
   ...over,
 });
 
@@ -57,18 +64,15 @@ describe('rateComment — contractor write path', () => {
     expect(saved.tradesNeeded[0].rateComment).toBe('Rate assumes weekend access.');
   });
 
-  it('keeps the comment when no budget was set', async () => {
+  it('keeps the comment on an old trade that has no budget', async () => {
     const contractor = await createContractor();
-    const site       = await createSite(contractor, { tradesNeeded: [trade()] });
+    const site       = await createSite(contractor, { tradesNeeded: [legacyTrade()] });
 
     await request(app)
       .patch(`/api/contractor/sites/${site._id}`)
       .set(asContractor(contractor))
-      .send({ tradesNeeded: [{
-        name: 'Painter', assigned: false,
-        budgetType: null, maxAmount: null, totalHours: null, workers_no: null,
-        rateComment: 'Priced after a site visit.',
-      }] });
+      .send({ tradesNeeded: [legacyTrade({ rateComment: 'Priced after a site visit.' })] })
+      .expect(200);
 
     const saved = await Site.findById(site._id).lean();
     expect(saved.tradesNeeded[0].budgetType).toBeNull();
@@ -92,7 +96,7 @@ describe('rateComment — contractor write path', () => {
     expect(saved.tradesNeeded[0].requiredDate).toBe('2099-12-01');
   });
 
-  it('accepts a plain string trade array without crashing', async () => {
+  it('a plain string trade array is read without crashing — and refused, because it carries no job hours', async () => {
     const contractor = await createContractor();
     const site       = await createSite(contractor, { tradesNeeded: [trade()] });
 
@@ -101,10 +105,10 @@ describe('rateComment — contractor write path', () => {
       .set(asContractor(contractor))
       .send({ tradesNeeded: ['Plumber'] });
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('job_hours_required');
     const saved = await Site.findById(site._id).lean();
-    expect(saved.tradesNeeded[0].name).toBe('Plumber');
-    expect(saved.tradesNeeded[0].rateComment).toBe('');
+    expect(saved.tradesNeeded[0].name).toBe('Painter');   // nothing was overwritten
   });
 });
 

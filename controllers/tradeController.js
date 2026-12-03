@@ -14,6 +14,7 @@ import { uploadPhoto } from '../utils/cloudinary.js';
 import { geocodeAddress } from '../utils/geocode.js';
 import { getWorkersCommitted } from '../utils/workerSlots.js';
 import { isPastDate } from '../utils/dateKeys.js';
+import { validHourlyRate } from '../utils/hourlyRate.js';
 import { relocateTradePro, saveTradeProLocation, usesLiveGps } from '../utils/tradeProLocation.js';
 import { owedDollars } from '../utils/orderPayout.js';
 
@@ -166,7 +167,13 @@ export async function updateMe(req, res, next) {
     if (phone           !== undefined) updates.phone           = phone;
     if (address         !== undefined) updates.address         = address;
     if (professionality !== undefined) updates.professionality = professionality;
-    if (hourlyRate      !== undefined) updates.hourlyRate      = hourlyRate ? parseFloat(hourlyRate) : null;
+    if (hourlyRate !== undefined) {
+      // Can be changed, not removed — bookings and deposits need it
+      if (!validHourlyRate(hourlyRate)) {
+        return res.status(400).json({ code: 'hourly_rate_required', message: 'Your hourly rate must be a number above $0.' });
+      }
+      updates.hourlyRate = parseFloat(hourlyRate);
+    }
     if (locationConsent !== undefined) updates.locationConsent = locationConsent === true || locationConsent === 'true';
 
     if (req.file) {
@@ -403,26 +410,45 @@ export async function getMessages(req, res, next) {
         type: { $in: ['availability', 'approval'] },
       })
         .populate('site',       'name address zip city type photo tradesNeeded')
+        .populate('sourceSite', 'zip city address type photo')
         .populate('contractor', 'companyName email')
         .sort({ createdAt: -1 })
         .lean(),
-      TradePro.findById(req.userId).select('professionality').lean(),
+      TradePro.findById(req.userId).select('professionality hourlyRate').lean(),
     ]);
 
     // An availability request arrives BEFORE the contractor has confirmed
     // anyone, so the project's name/address stay hidden until they do — and
     // other trades' budgets and rate notes are never included at all.
     const booked = await getBookedSiteIds(req.userId, messages.map((m) => m.site?._id));
+    // Card details for the trade pro: what is needed and what it would pay
+    const details = (m) => {
+      const slot    = m.site?.tradesNeeded?.find((t) => t.name?.toLowerCase() === (m.tradeName || pro?.professionality || '').toLowerCase());
+      const hours   = slot?.totalHours ?? m.totalHours ?? null;
+      const workers = m.workersOffered ?? 1;
+      const rate    = pro?.hourlyRate ?? null;
+      return {
+        tradeNeeded:  m.tradeName || slot?.name || pro?.professionality || null,
+        hoursPerWorker: hours,
+        estimatedPay: rate && hours ? parseFloat((workers * rate * hours).toFixed(2)) : null,
+        // Direct request: only the project's photo, type and "City · ZIP"
+        sourceSite: m.sourceSite
+          ? { photo: m.sourceSite.photo ?? null, type: m.sourceSite.type ?? null, label: siteLocationLabel(m.sourceSite) }
+          : null,
+      };
+    };
+
     res.json({
-      messages: messages.map((m) => (m.site
-        ? {
-            ...m,
-            site: siteForTrade(m.site, {
-              booked:       booked.has(String(m.site._id)),
-              ownTradeName: m.tradeName || pro?.professionality,
-            }),
-          }
-        : m)),
+      messages: messages.map((m) => ({
+        ...m,
+        ...details(m),
+        ...(m.site && {
+          site: siteForTrade(m.site, {
+            booked:       booked.has(String(m.site._id)),
+            ownTradeName: m.tradeName || pro?.professionality,
+          }),
+        }),
+      })),
     });
   } catch (err) {
     next(err);
@@ -1282,6 +1308,9 @@ export async function getPaymentApproved(req, res, next) {
         site_id:       m.site       ?? null,
         contractor_id: m.contractor ?? null,
         actual_hours:  snapshot.actual_hours ?? 0,
+        // Needed to send the hours again for the same team — without it the
+        // corrected order was billed for 1 worker
+        workers_no:    snapshot.workers_no   ?? 1,
         hourly_rate:   snapshot.hourly_rate  ?? null,
         order_sum:     snapshot.order_sum    ?? 0,
         createdAt:     m.createdAt,
@@ -1298,6 +1327,7 @@ export async function getPaymentApproved(req, res, next) {
         site_id:       m.site       ?? null,
         contractor_id: m.contractor ?? null,
         actual_hours:  snapshot.actual_hours ?? 0,
+        workers_no:    snapshot.workers_no   ?? 1,
         hourly_rate:   snapshot.hourly_rate  ?? null,
         order_sum:     snapshot.order_sum    ?? 0,
         createdAt:     m.createdAt,

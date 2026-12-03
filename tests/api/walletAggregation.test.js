@@ -63,7 +63,7 @@ describe('Wallet — many jobs, one payout', () => {
     const res = await request(app).post('/api/auth/register/trade')
       .field('fullName', 'Agg Test').field('email', `agg${Date.now()}@test.local`).field('password', 'Abcdefg!')
       .field('phone', '5550200').field('address', '1 Main St').field('city', 'New York').field('state', 'NY')
-      .field('zip', '10001').field('professionality', 'Painter').field('stripeTosAccepted', 'true');
+      .field('zip', '10001').field('professionality', 'Painter').field('hourlyRate', '50').field('employmentType', 'subcontractor').field('stripeTosAccepted', 'true');
     expect(res.status).toBe(201);
     expect(stripeMock.accounts.create.mock.calls[0][0].settings).toEqual({ payouts: { schedule: { interval: 'manual' } } });
   });

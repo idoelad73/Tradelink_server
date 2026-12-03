@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import Site         from '../models/Site.js';
+import Site, { findDuplicateTradeName } from '../models/Site.js';
 import TradePro     from '../models/TradePro.js';
 import Contractor   from '../models/Contractor.js';
 import WorkHoursOrder from '../models/WorkHoursOrder.js';
@@ -8,6 +8,8 @@ import { protect, adminOnly } from '../middleware/auth.js';
 import { getAllTradeRates } from '../utils/tradeRates.js';
 import { siteLocationLabel, resolveSiteLocation } from '../utils/siteLocation.js';
 import { commissionReport } from '../utils/commissionReport.js';
+import { mergeAdminTrades } from '../utils/adminSiteTrades.js';
+import { validHourlyRate } from '../utils/hourlyRate.js';
 
 import authRoutes       from './auth.js';
 import contractorRoutes from './contractor.js';
@@ -237,7 +239,26 @@ router.patch('/admin/tradepros/:id', protect, adminOnly, async (req, res, next) 
     if (fullName        !== undefined) update.fullName        = fullName;
     if (professionality !== undefined) update.professionality = professionality;
     if (email           !== undefined) update.email           = email;
-    if (hourlyRate      !== undefined) update.hourlyRate      = hourlyRate === '' ? null : Number(hourlyRate);
+
+    // The hourly rate can be changed, never removed — the booking deposit and
+    // the job's pay are calculated from it, and a pro without one can't be
+    // approved for a job or save their own profile. An empty field used to be
+    // saved as "no rate" (and 0 was accepted).
+    if (hourlyRate !== undefined) {
+      const empty = hourlyRate === '' || hourlyRate === null;
+      if (empty) {
+        const current = await TradePro.findById(req.params.id).select('hourlyRate').lean();
+        if (!current) return res.status(404).json({ message: 'Trade professional not found' });
+        // A pro who already has no rate (old account): the other fields can still be edited
+        if (validHourlyRate(current.hourlyRate)) {
+          return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate can\'t be removed. Enter a number above $0.' });
+        }
+      } else if (!validHourlyRate(hourlyRate)) {
+        return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate must be a number above $0 (up to $1,000).' });
+      } else {
+        update.hourlyRate = Number(hourlyRate);
+      }
+    }
 
     const updated = await TradePro.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true })
       .select('fullName photo professionality email hourlyRate avgGrade gradeCount')
@@ -264,7 +285,7 @@ router.delete('/admin/tradepros/:id', protect, adminOnly, async (req, res, next)
 router.get('/admin/sites', protect, adminOnly, async (_req, res, next) => {
   try {
     const sites = await Site.find({})
-      .select('name type address tradesNeeded photo status')
+      .select('name type address zip city tradesNeeded photo status')
       .sort({ createdAt: -1 })
       .lean();
     res.json({ sites });
@@ -276,26 +297,52 @@ router.get('/admin/sites', protect, adminOnly, async (_req, res, next) => {
 // Admin — update a site
 router.patch('/admin/sites/:id', protect, adminOnly, async (req, res, next) => {
   try {
-    const { name, type, address, status, tradesNeeded } = req.body;
+    const current = await Site.findById(req.params.id).select('address zip city tradesNeeded').lean();
+    if (!current) return res.status(404).json({ message: 'Site not found' });
+
+    const { name, type, status, tradesNeeded, address, zip, city } = req.body;
     const update = {};
     if (name         !== undefined) update.name         = name;
     if (type         !== undefined) update.type         = type;
-    if (address      !== undefined) update.address      = address;
     if (status       !== undefined) update.status       = status;
-    if (tradesNeeded !== undefined) update.tradesNeeded = tradesNeeded;
+
+    // Trades: the dashboard form only edits a trade's name and "assigned" flag.
+    // Saving the list as sent used to wipe everything else on every trade — its
+    // date, workers, budget, job hours, rate note and the booked trade pro.
+    // Each incoming trade is merged onto the stored one instead.
+    if (tradesNeeded !== undefined) {
+      const merged = mergeAdminTrades(tradesNeeded, current.tradesNeeded);
+      if (merged.error) return res.status(400).json({ message: merged.error });
+      const dup = findDuplicateTradeName(merged.trades);
+      if (dup) return res.status(400).json({ message: `"${dup}" is listed more than once — each trade can only appear once per project` });
+      update.tradesNeeded = merged.trades;
+    }
+
+    // A location field that is sent back unchanged is not a location edit. The
+    // dashboard form always sends the address, so saving any other field used
+    // to count as "a new address with no ZIP" and cleared the ZIP and city of
+    // every project whose address text doesn't contain the ZIP.
+    // When the location really is edited, the values are used exactly as sent
+    // (a ZIP/city sent along with a new address is the admin's explicit choice).
+    const differs = (sent, stored) => sent !== undefined && String(sent ?? '').trim() !== String(stored ?? '').trim();
+    const locationChanged = differs(address, current.address) || differs(zip, current.zip) || differs(city, current.city);
+
+    if (locationChanged && address !== undefined && !String(address ?? '').trim()) {
+      return res.status(400).json({ message: 'Project address is required.' });
+    }
+    if (locationChanged && address !== undefined) update.address = address;
 
     // Address / ZIP / city changed — same rules as the contractor's own edit
     // (utils/siteLocation.js): re-geocode, and keep zip + city in step with the
     // address. They drive the "City · ZIP" label trade pros see, so re-geocoding
     // alone left a project moved to Boston still showing "New York · 10028".
-    const { zip, city } = req.body;
-    if (address !== undefined || zip !== undefined || city !== undefined) {
+    if (locationChanged) {
       let locInput = { address, zip, city };
-      if (!address) {
-        // ZIP/city-only edit keeps the stored street address (and its exact map point)
-        const current = await Site.findById(req.params.id).select('address').lean();
-        if (current?.address) locInput = { ...locInput, address: current.address };
-      }
+      // ZIP/city-only edit keeps the stored street address (and its exact map point)
+      if (!address && current.address) locInput = { ...locInput, address: current.address };
+      // City-only edit keeps the stored ZIP (without it the new city was dropped
+      // whenever the address text has no ZIP in it)
+      if (zip === undefined && city !== undefined && current.zip) locInput.zip = current.zip;
       const loc = await resolveSiteLocation(locInput, { required: false });
       if (loc.error) return res.status(400).json({ message: loc.error });
       if (loc.fields) {
@@ -303,7 +350,11 @@ router.patch('/admin/sites/:id', protect, adminOnly, async (req, res, next) => {
         // New address with no ZIP in it and none supplied: clear the old ZIP/city
         // rather than keep showing the previous location. Trade pros then see a
         // neutral "Residential/Commercial project" until a ZIP is entered.
-        if (address && loc.fields.zip === undefined) { update.zip = ''; update.city = ''; }
+        if (loc.fields.zip === undefined) {
+          if (differs(address, current.address)) { update.zip = ''; update.city = ''; }
+          // Project with no ZIP at all: a city typed by the admin is still saved
+          else if (differs(city, current.city))  { update.city = String(city ?? '').trim(); }
+        }
       }
     }
 

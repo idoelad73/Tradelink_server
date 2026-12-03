@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import { notifyMessageParticipants } from '../utils/realtime.js';
 const { Schema } = mongoose;
 
 /**
@@ -26,6 +27,9 @@ const messageSchema = new Schema(
     // Required except on contractor rate explanations, which belong to a trade slot, not a pro
     tradePro:      { type: Schema.Types.ObjectId, ref: 'TradePro',   required: function () { return this.type !== RATE_EXPLANATION_TYPE; }, index: true },
     site:          { type: Schema.Types.ObjectId, ref: 'Site',       default: null },
+    // Direct (quick-search) requests: the contractor's project the search started from.
+    // Only its photo and "City · ZIP" are shown to the trade pro.
+    sourceSite:    { type: Schema.Types.ObjectId, ref: 'Site',       default: null },
     contractor:    { type: Schema.Types.ObjectId, ref: 'Contractor', required: true },
     requestedDate: { type: String, default: '' },   // YYYY-MM-DD
     text:          { type: String, default: '' },
@@ -74,6 +78,24 @@ messageSchema.index(
   { site: 1, tradeName: 1, type: 1 },
   { unique: true, partialFilterExpression: { type: RATE_EXPLANATION_TYPE } }
 );
+
+// ── Live updates: tell both people when one of their messages changes ────────
+// (utils/realtime.js — a no-op when no socket server is running.)
+messageSchema.post('save',             (doc)  => notifyMessageParticipants(doc));
+messageSchema.post('insertMany',       (docs) => notifyMessageParticipants(docs));
+messageSchema.post('findOneAndUpdate', (doc)  => notifyMessageParticipants(doc));
+messageSchema.post('findOneAndDelete', (doc)  => notifyMessageParticipants(doc));
+// Bulk updates/deletes don't return documents: note who they touch beforehand.
+for (const op of ['updateOne', 'updateMany', 'deleteOne', 'deleteMany']) {
+  messageSchema.pre(op, { document: false, query: true }, async function () {
+    try {
+      this._liveParticipants = await this.model.find(this.getFilter()).select('tradePro contractor').lean();
+    } catch { this._liveParticipants = []; }
+  });
+  messageSchema.post(op, { document: false, query: true }, function () {
+    notifyMessageParticipants(this._liveParticipants);
+  });
+}
 
 const Message = mongoose.model('Message', messageSchema);
 export default Message;

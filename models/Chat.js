@@ -16,7 +16,8 @@ const chatSchema = new Schema(
   {
     contractorId: { type: Schema.Types.ObjectId, ref: 'Contractor', required: true, index: true },
     tradeProId:   { type: Schema.Types.ObjectId, ref: 'TradePro',   required: true, index: true },
-    siteId:       { type: Schema.Types.ObjectId, ref: 'Site',       required: true, index: true },
+    // null = DIRECT chat (quick-search booking, no project) — one per contractor + trade pro
+    siteId:       { type: Schema.Types.ObjectId, ref: 'Site',       default: null, index: true },
     siteName:     { type: String, default: '' },
     tradeName:    { type: String, default: '' },  // trade pro's full name
     messages:     [messageSchema],

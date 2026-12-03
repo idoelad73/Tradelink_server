@@ -65,7 +65,7 @@ describe('Terms acceptance — trade registration', () => {
       .field('password',        'Abcdefg!')
       .field('phone',           '5550200')
       .field('address',         '2 Main St, New York, NY')
-      .field('professionality', 'Painter')
+      .field('professionality', 'Painter').field('hourlyRate', '50').field('zip', '10001').field('employmentType', 'self_employed')
       .field('termsVersion',    '2026-10-18');
 
     expect(res.status).toBe(201);

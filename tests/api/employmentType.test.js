@@ -14,7 +14,7 @@ const register = (extra = {}) => {
     .field('password',        'Abcdefg!')
     .field('phone',           '5550200')
     .field('address',         '2 Main St, New York, NY')
-    .field('professionality', 'Painter');
+    .field('professionality', 'Painter').field('hourlyRate', '50').field('zip', '10001');
   for (const [k, v] of Object.entries(extra)) req = req.field(k, v);
   return req.then((res) => ({ res, email }));
 };
@@ -27,13 +27,14 @@ describe('Trade registration — employmentType', () => {
     expect(saved.employmentType).toBe(value);
   });
 
-  it('is optional — stored as null when omitted or empty', async () => {
+  it('is required — registration without a work type is refused', async () => {
     const a = await register();
     const b = await register({ employmentType: '' });
-    expect(a.res.status).toBe(201);
-    expect(b.res.status).toBe(201);
-    expect((await TradePro.findOne({ email: a.email }).lean()).employmentType).toBeNull();
-    expect((await TradePro.findOne({ email: b.email }).lean()).employmentType).toBeNull();
+    for (const { res, email } of [a, b]) {
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('work_type_required');
+      expect(await TradePro.findOne({ email })).toBeNull();
+    }
   });
 
   it('rejects an unknown value with 400 and creates no account', async () => {
