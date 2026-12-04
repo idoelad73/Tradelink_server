@@ -1,4 +1,5 @@
 import Message from '../models/Message.js';
+import { exactCaseInsensitive } from './escapeRegex.js';
 
 // 'availability' is intentionally excluded — approveMessage() ALWAYS spawns a
 // 'worker_offer' successor the moment an availability request is approved (the
@@ -21,7 +22,7 @@ export async function getWorkersCommitted(siteId, tradeName, statuses = ['accept
     site:      siteId,
     type:      { $in: COMMITMENT_TYPES },
     status:    { $in: statuses },
-    tradeName: { $regex: new RegExp(`^${tradeName}$`, 'i') },
+    tradeName: exactCaseInsensitive(tradeName),
   };
   if (excludeTradeProId) query.tradePro = { $ne: excludeTradeProId };
   const msgs = await Message.find(query).select('workersOffered tradePro requestedDate type').lean();

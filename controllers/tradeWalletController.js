@@ -8,7 +8,7 @@ import { walletBankChangedEmail, walletPayoutSentEmail } from '../email_template
 import { cents, deliveredCents, owedCents, owedDollars } from '../utils/orderPayout.js';
 import { publicStripeMessage, logStripeError } from '../utils/stripeErrors.js';
 import { walletVerification, NO_VERIFICATION } from '../utils/walletVerification.js';
-import { issueReceiptsForPaidOrder } from '../utils/receipts.js';
+import { issueReceiptsForPaidOrder, retryPendingReceipts } from '../utils/receipts.js';
 
 /**
  * Trade pro wallet.
@@ -20,6 +20,8 @@ import { issueReceiptsForPaidOrder } from '../utils/receipts.js';
  */
 
 const dollars = (cents) => Math.round(cents) / 100;
+// How long an approval may be busy sending an order's transfers (see settlingAt)
+const SETTLING_WINDOW_MS = 2 * 60 * 1000;
 const usd     = (list = []) => list.filter((b) => b.currency === 'usd').reduce((s, b) => s + b.amount, 0);
 
 const jobStatus = (o) => {
@@ -128,13 +130,25 @@ async function collectedForOrder(order) {
       status:                'approved',
       _id:                   { $ne: order._id },
       createdAt:             { $lt: order.createdAt },
-    }).select('order_sum').lean();
-    const usedByEarlier = earlier.reduce((s, o) => s + cents(o.order_sum), 0);
-    depositShare = Math.min(cents(order.order_sum), Math.max(0, deposit.cents - usedByEarlier));
+    }).select('order_sum deposit_sum').lean();
+    // deposit_sum = the part of a job that was paid from the deposit (recorded
+    // at approval). Older orders have none: they drew at most their whole amount.
+    const fromDeposit   = (o) => cents(o.deposit_sum ?? o.order_sum);
+    const usedByEarlier = earlier.reduce((s, o) => s + fromDeposit(o), 0);
+    depositShare = Math.min(fromDeposit(order), Math.max(0, deposit.cents - usedByEarlier));
   }
 
   return { overage, deposit, depositShare, total: (overage?.cents ?? 0) + depositShare };
 }
+
+// Stripe answered and said no: nothing was sent (a 4xx other than "conflict" /
+// "slow down"). Anything else — no answer, a 5xx — may or may not have gone
+// through, so that request is repeated under the SAME key.
+const definiteRefusal = (err) => {
+  const status = err?.statusCode;
+  if (typeof status === 'number') return status >= 400 && status < 500 && status !== 409 && status !== 429;
+  return err?.type === 'StripeInvalidRequestError' || err?.type === 'StripePermissionError';
+};
 
 /**
  * Delivers job money that is still owed to the pro (approved, but the transfer
@@ -158,25 +172,39 @@ async function collectedForOrder(order) {
  *   • whatever the record says, the amount is capped by what Stripe itself
  *     reports as already transferred for the order.
  *
- * @returns {{ settled: number, uncollectedCents: number }}
+ * A transfer Stripe REFUSES is reported back (failedCents + a sentence the pro
+ * may read) and the order's attempt counter goes up, so the next Payout sends a
+ * fresh request instead of getting yesterday's refusal replayed.
+ *
+ * @returns {{ settled: number, uncollectedCents: number, failedCents: number, failedMessage: string | null }}
  */
 export async function settleOwedTransfers(pro) {
+  // Receipts that failed after an earlier payout (N29) — never fails the payout
+  await retryPendingReceipts({ trade_id: pro._id });
+
   const owed = await WorkHoursOrder.find({
     trade_id:      pro._id,
     status:        'approved',
     paymentStatus: { $ne: 'paid' },
     payment_sum:   { $gt: 0 },
+    // An order whose approval is sending its transfers right now is left alone
+    // (its amounts are on record from the first moment) — otherwise a Payout
+    // pressed in those seconds would send the same money a second time.
+    $or: [{ settlingAt: null }, { settlingAt: { $lt: new Date(Date.now() - SETTLING_WINDOW_MS) } }],
   }).lean();
 
   let settled = 0;
   let uncollectedCents = 0;
-  if (!owed.length) return { settled, uncollectedCents };
+  let failedCents = 0;
+  let failedMessage = null;
+  const result = () => ({ settled, uncollectedCents, failedCents, failedMessage });
+  if (!owed.length) return result();
 
   // Stripe's own record of what already reached this wallet for these orders.
   // No answer → send nothing; the orders stay owed for the next payout.
   const oldest   = Math.min(...owed.map((o) => new Date(o.createdAt ?? Date.now()).getTime()));
   const atStripe = await transfersAtStripe(pro.stripeAccountId, Math.floor(oldest / 1000) - 3600);
-  if (!atStripe) return { settled, uncollectedCents };
+  if (!atStripe) return result();
 
   // The job is now paid in full → record it, then issue the receipts both sides
   // were promised at approval ("you'll receive your receipt once it settles").
@@ -186,6 +214,7 @@ export async function settleOwedTransfers(pro) {
       stripeTransferId:    o.stripeTransferId ?? transferId ?? null,
       transferred_sum:     o.payment_sum,
       paymentStatus:       'paid',
+      receiptsPending:     true,   // cleared by issueReceiptsForPaidOrder once both exist
       payoutBlockedCode:   null,
       payoutBlockedReason: null,
     });
@@ -241,14 +270,20 @@ export async function settleOwedTransfers(pro) {
         metadata:    { orderId: String(o._id), tradeProId: String(pro._id) },
         // The key names the exact request, so a retry of the same request can
         // never send twice, and a different amount or source is a new request.
-      }, { idempotencyKey: `wallet-settle-${o._id}-${remaining}-${source ?? 'balance'}` });
+        // After a refusal the next attempt gets a new key (settleAttempts).
+      }, { idempotencyKey: `wallet-settle-${o._id}-${remaining}-${source ?? 'balance'}${o.settleAttempts ? `-try${o.settleAttempts}` : ''}` });
       await markPaid(o, tr.id);
       settled += 1;
     } catch (err) {
-      console.warn(`[wallet] could not settle ${dollars(remaining)} of order ${o._id} from ${source ?? 'collected balance'}: ${err.message}`);
+      logStripeError(`wallet delivery of ${dollars(remaining)} for order ${o._id} from ${source ?? 'collected balance'}`, err);
+      failedCents += remaining;
+      failedMessage ??= publicStripeMessage(err, 'Our payment provider could not move it right now.');
+      if (definiteRefusal(err)) {
+        await WorkHoursOrder.updateOne({ _id: o._id }, { $inc: { settleAttempts: 1 } }).catch(() => {});
+      }
     }
   }
-  return { settled, uncollectedCents };
+  return result();
 }
 
 // ── GET /api/trade/wallet ─────────────────────────────────────────────────────
@@ -256,6 +291,9 @@ export async function getWallet(req, res, next) {
   try {
     const pro = await TradePro.findById(req.userId).select('fullName stripeAccountId').lean();
     if (!pro) return res.status(404).json({ message: 'TradePro not found' });
+
+    // A receipt that failed after an earlier wallet payout is tried again here
+    await retryPendingReceipts({ trade_id: req.userId });
 
     const orders = await WorkHoursOrder.find({ trade_id: req.userId, status: 'approved' })
       .populate('site_id', 'name')
@@ -277,8 +315,6 @@ export async function getWallet(req, res, next) {
         hours:      o.actual_hours,
         workers:    o.workers_no ?? 1,
         rate:       o.hourly_rate ?? null,
-        total:      o.order_sum ?? 0,
-        fee,
         amount,
         owed,
         status,
@@ -326,6 +362,10 @@ export async function getWallet(req, res, next) {
         status:      p.status,
         created:     new Date(p.created * 1000).toISOString(),
         arrivalDate: p.arrival_date ? new Date(p.arrival_date * 1000).toISOString().slice(0, 10) : null,
+        // Why the bank sent it back (e.g. 'no_account', 'account_closed') —
+        // the money returns to the wallet and can be paid out again
+        failureCode:    p.status === 'failed' ? (p.failure_code ?? null) : null,
+        failureMessage: p.status === 'failed' ? (p.failure_message ?? null) : null,
       }));
     }
 
@@ -495,30 +535,17 @@ async function runPayout(req, res) {
     const accountId = pro.stripeAccountId;
 
     // Attach / replace the bank account
+    let savedBank = null;
+    // Each step stands alone. They used to share one try/catch: the new bank
+    // was added (and made the default), then a failure while tidying up — the
+    // list of old banks, the profile flag, the email — answered "your bank
+    // details were not accepted", although payouts already went to the new bank.
     if (bankToken) {
+      // 1. Add the new bank. ONLY a failure here means "not accepted".
+      let ext;
       try {
-        const ext = await stripe.accounts.createExternalAccount(accountId, {
+        ext = await stripe.accounts.createExternalAccount(accountId, {
           external_account: bankToken, default_for_currency: true,
-        });
-        // Keep only the new bank so payouts can't go to an old one
-        const all = await stripe.accounts.listExternalAccounts(accountId, { object: 'bank_account', limit: 10 });
-        const previous = (all.data ?? []).filter((b) => b.id !== ext.id);
-        for (const b of previous) {
-          await stripe.accounts.deleteExternalAccount(accountId, b.id).catch(() => {});
-        }
-        await TradePro.findByIdAndUpdate(pro._id, { stripeOnboarded: true });
-
-        // Tell the owner — sent now, whether or not a payout follows. Never
-        // blocks or fails the request (deliverMail swallows mail errors).
-        console.log(`[wallet] bank ${previous.length ? 'changed' : 'added'} for ${pro._id} → ••${ext.last4}`);
-        await deliverMail({
-          to:    pro.email,
-          stage: 'wallet_bank_changed',
-          build: () => walletBankChangedEmail({
-            tradeName: pro.fullName,
-            bank:      { last4: ext.last4, bankName: ext.bank_name ?? null },
-            replaced:  previous.length > 0,
-          }),
         });
       } catch (err) {
         // Stripe's own text is logged, never returned (utils/stripeErrors.js)
@@ -528,22 +555,68 @@ async function runPayout(req, res) {
           message: publicStripeMessage(err, 'Your bank details were not accepted. Please check the routing and account numbers and try again.'),
         });
       }
+
+      // 2. Remove the old bank(s) so payouts can't go to one. The new bank is
+      //    already the default — a failure here does not undo the change.
+      let replaced = false;
+      try {
+        const all = await stripe.accounts.listExternalAccounts(accountId, { object: 'bank_account', limit: 10 });
+        const previous = (all.data ?? []).filter((b) => b.id !== ext.id);
+        replaced = previous.length > 0;
+        for (const b of previous) {
+          await stripe.accounts.deleteExternalAccount(accountId, b.id)
+            .catch((err) => logStripeError(`removing old bank ${b.id} from ${accountId}`, err));
+        }
+      } catch (err) {
+        logStripeError(`listing old banks of ${accountId} after a bank change`, err);
+      }
+
+      // 3. Profile flag
+      await TradePro.findByIdAndUpdate(pro._id, { stripeOnboarded: true })
+        .catch((err) => console.error(`[wallet] could not mark ${pro._id} as onboarded: ${err.message}`));
+
+      // 4. Tell the owner — sent now, whether or not a payout follows.
+      console.log(`[wallet] bank ${replaced ? 'changed' : 'added'} for ${pro._id} → ••${ext.last4}`);
+      try {
+        await deliverMail({
+          to:    pro.email,
+          stage: 'wallet_bank_changed',
+          build: () => walletBankChangedEmail({
+            tradeName: pro.fullName,
+            bank:      { last4: ext.last4, bankName: ext.bank_name ?? null },
+            replaced,
+          }),
+        });
+      } catch (err) {
+        console.error(`[wallet] bank-change email for ${pro._id} failed: ${err.message}`);
+      }
+      savedBank = { last4: ext.last4, bankName: ext.bank_name ?? null, status: ext.status ?? null };
     }
 
-    const bank = await bankOf(accountId);
+    // The bank just saved is known even if the lookup fails right now
+    const bank = savedBank
+      ? await bankOf(accountId).catch((err) => { logStripeError(`bank lookup for ${accountId}`, err); return savedBank; }) ?? savedBank
+      : await bankOf(accountId);
     if (!bank) {
       return res.status(400).json({ code: 'bank_required', message: 'Enter your bank routing and account number to get paid.' });
     }
 
     // Bring in any job money that is still owed before paying out — only for
     // jobs the contractor has actually paid for (see settleOwedTransfers).
-    const { uncollectedCents } = await settleOwedTransfers(pro);
+    const { uncollectedCents, failedCents, failedMessage } = await settleOwedTransfers(pro);
     // Earnings for approved work whose payment from the contractor has not been
     // collected yet. Shown to the pro so the amount isn't simply "missing".
     const awaitingContractorPayment = dollars(uncollectedCents);
     const awaitingNote = uncollectedCents > 0
       ? ` $${awaitingContractorPayment.toFixed(2)} of your earnings is waiting for the contractor's payment to be collected and can't be paid out yet — contact TradeLink support if this doesn't clear.`
       : '';
+    // Owed job money that could not be moved into the wallet just now. The pro
+    // used to be told only "there is no money in your wallet", with no reason.
+    const undelivered = dollars(failedCents);
+    const failedNote = failedCents > 0
+      ? ` $${undelivered.toFixed(2)} of your earnings could not be moved into your wallet just now: ${failedMessage} It will be tried again the next time you press Payout — contact TradeLink support if it keeps happening.`
+      : '';
+    const notes = `${awaitingNote}${failedNote}`;
 
     const bal       = await stripe.balance.retrieve({ stripeAccount: accountId });
     const available = usd(bal.available);
@@ -559,14 +632,18 @@ async function runPayout(req, res) {
           bankSaved: !!bankToken,
           clearing:  dollars(pending),
           awaitingContractorPayment,
-          message:   `Your $${dollars(pending).toFixed(2)} is still clearing at Stripe (usually about 2 business days). Your bank account is saved — press Payout again once the money is available.${awaitingNote}`,
+          undelivered,
+          note:      notes.trim() || null,
+          message:   `Your $${dollars(pending).toFixed(2)} is still clearing at Stripe (usually about 2 business days). Your bank account is saved — press Payout again once the money is available.${notes}`,
         });
       }
       return res.status(400).json({
         code:    'no_funds',
         bank,
         awaitingContractorPayment,
-        message: `There is no money in your wallet to pay out yet.${awaitingNote}`,
+        undelivered,
+        bankSaved: !!bankToken,
+        message: `There is no money in your wallet to pay out yet.${notes}`,
       });
     }
 
@@ -597,6 +674,9 @@ async function runPayout(req, res) {
         },
         bank,
         awaitingContractorPayment,
+        undelivered,
+        // Why the payout may be smaller than the pro expected (null = nothing to add)
+        note: notes.trim() || null,
       });
     } catch (err) {
       logStripeError(`payout for ${accountId}`, err);

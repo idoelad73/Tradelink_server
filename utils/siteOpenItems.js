@@ -45,10 +45,10 @@ const conflict = (message) => Object.assign(new Error(message), { statusCode: 40
  *   { state: 'none' }                                   → cancelled / nothing live
  *   { state: 'processing' }                             → Stripe still working on it
  *
- * "Used" = the approved work orders that drew on this deposit (order_sum is the
- * amount taken from the contractor for the job: the trade pro's payout plus the
- * platform fee), capped at what was charged — anything above the deposit was
- * charged separately as overage.
+ * "Used" = what the approved work orders took from this deposit (deposit_sum;
+ * for older orders order_sum — the amount taken from the contractor for the
+ * job: the trade pro's payout plus the platform fee), capped at what was
+ * charged — anything above the deposit was charged separately as overage.
  */
 async function getDepositState(paymentIntentId, siteId) {
   const pi = await stripe.paymentIntents.retrieve(paymentIntentId, { expand: ['latest_charge'] });
@@ -63,8 +63,10 @@ async function getDepositState(paymentIntentId, siteId) {
 
   const orders = await WorkHoursOrder.find({
     site_id: siteId, stripePaymentIntentId: paymentIntentId, status: 'approved',
-  }).select('order_sum').lean();
-  const orderCents = Math.round(orders.reduce((s, o) => s + (o.order_sum || 0), 0) * 100);
+  }).select('order_sum deposit_sum').lean();
+  // deposit_sum = the part of the job that was paid from the deposit. Orders
+  // from before it was recorded drew (at most) their whole amount.
+  const orderCents = Math.round(orders.reduce((s, o) => s + (o.deposit_sum ?? o.order_sum ?? 0), 0) * 100);
   const usedCents  = Math.min(chargedCents, orderCents);
 
   return {
@@ -153,14 +155,20 @@ export async function getSiteOpenItems(site) {
     }
 
     if (dep.state === 'hold' || dep.state === 'processing') {
-      items.push({
-        kind:       'deposit',
-        tradeProId: m.tradePro?._id ? String(m.tradePro._id) : null,
-        label:      `Deposit held for ${who(m.tradePro, m.tradeName)}`,
-        detail:     m.min_deposit != null ? `$${m.min_deposit}` : '',
-        amount:     m.min_deposit ?? null,
-        blocking:   false,
-      });
+      // One card hold can cover several trade pros — each has their own
+      // deposit record with their share, and each is told when it is released.
+      const records = msgs.filter((x) => x.type === 'payment' && x.status === 'deposited'
+        && x.stripeDepositIntentId === intentId && DEPOSIT_LIVE.includes(x.depositStatus));
+      for (const r of (records.length ? records : [m])) {
+        items.push({
+          kind:       'deposit',
+          tradeProId: r.tradePro?._id ? String(r.tradePro._id) : null,
+          label:      `Deposit held for ${who(r.tradePro, r.tradeName)}`,
+          detail:     r.min_deposit != null ? `$${r.min_deposit}` : '',
+          amount:     r.min_deposit ?? null,
+          blocking:   false,
+        });
+      }
     } else if (dep.state === 'charged' && dep.unusedCents > 0) {
       // No tradeProId: this refund is between the contractor and their card —
       // it is not a "your deposit was released" event for the trade pro.

@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { registerTrade, registerContractor, loginTrade, loginContractor, loginAdmin, forgotPassword, resetPassword, refreshToken, logout } from '../controllers/authController.js';
 import { tradeRegistrationUpload, handleUploadError } from '../middleware/upload.js';
-import { authLimiter, passwordResetLimiter } from '../middleware/rateLimit.js';
+import { authLimiter, loginLimiter, passwordResetLimiter } from '../middleware/rateLimit.js';
 
 const router = Router();
 
@@ -18,9 +18,9 @@ router.post(
 router.post('/register/contractor', authLimiter, registerContractor);
 
 // Login routes — JSON body
-router.post('/login/trade',       authLimiter, loginTrade);
-router.post('/login/contractor',  authLimiter, loginContractor);
-router.post('/login/admin',       authLimiter, loginAdmin);
+router.post('/login/trade',       loginLimiter, loginTrade);
+router.post('/login/contractor',  loginLimiter, loginContractor);
+router.post('/login/admin',       loginLimiter, loginAdmin);
 
 // Password reset — stricter limit; forgot-password also sends a real email.
 router.post('/forgot-password', passwordResetLimiter, forgotPassword);

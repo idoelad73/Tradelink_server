@@ -15,7 +15,7 @@ const CARD_BORDER = '#86efac';
 
 function renderReceiptPdf({ receiptNumber, greetingName, firstRowLabel, firstRowValue,
   siteName, displayDate, actualHours, workersNo, hourlyRate, orderSum, feePercent,
-  feeSign, feeDollars, totalLabel, totalAmount }) {
+  feeSign, feeDollars, totalLabel, totalAmount, showFee = true, showOrderTotal = true }) {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margin: 0 });
     const chunks = [];
@@ -67,8 +67,8 @@ function renderReceiptPdf({ receiptNumber, greetingName, firstRowLabel, firstRow
     ];
     const rowH = 24;
     const cardTitleH = 30;
-    const totalRowH = 30;
-    const feeRowH = 22;
+    const totalRowH = showOrderTotal ? 30 : 0;
+    const feeRowH = showFee ? 22 : 0;   // the platform-fee line is on the trade pro's copy only
     const cardH = cardTitleH + rows.length * rowH + totalRowH + feeRowH + 16;
 
     doc.roundedRect(cardX, y, cardW, cardH, 12).fillAndStroke(CARD_BG, CARD_BORDER);
@@ -85,18 +85,22 @@ function renderReceiptPdf({ receiptNumber, greetingName, firstRowLabel, firstRow
       ry += rowH;
     });
 
-    // Divider before order total
-    doc.moveTo(cardX + 20, ry).lineTo(cardX + cardW - 20, ry).strokeColor(CARD_BORDER).lineWidth(1).stroke();
-    ry += 8;
-    doc.font('Helvetica').fontSize(10.5).fillColor(SLATE).text('Order Total', cardX + 20, ry);
-    doc.font('Helvetica-Bold').fontSize(11).fillColor(INK)
-      .text(`$${orderSum}`, cardX + 20, ry, { width: cardW - 40, align: 'right' });
-    ry += totalRowH;
+    // Divider before order total (the contractor's copy only)
+    if (showOrderTotal) {
+      doc.moveTo(cardX + 20, ry).lineTo(cardX + cardW - 20, ry).strokeColor(CARD_BORDER).lineWidth(1).stroke();
+      ry += 8;
+      doc.font('Helvetica').fontSize(10.5).fillColor(SLATE).text('Order Total', cardX + 20, ry);
+      doc.font('Helvetica-Bold').fontSize(11).fillColor(INK)
+        .text(`$${orderSum}`, cardX + 20, ry, { width: cardW - 40, align: 'right' });
+      ry += totalRowH;
+    }
 
-    doc.font('Helvetica').fontSize(10).fillColor(SLATE)
-      .text(`Platform Fee (${feePercent}%)`, cardX + 20, ry);
-    doc.font('Helvetica').fontSize(10).fillColor(MUTED)
-      .text(`${feeSign}$${feeDollars}`, cardX + 20, ry, { width: cardW - 40, align: 'right' });
+    if (showFee) {
+      doc.font('Helvetica').fontSize(10).fillColor(SLATE)
+        .text(`Platform Fee (${feePercent}%)`, cardX + 20, ry);
+      doc.font('Helvetica').fontSize(10).fillColor(MUTED)
+        .text(`${feeSign}$${feeDollars}`, cardX + 20, ry, { width: cardW - 40, align: 'right' });
+    }
 
     y += cardH + 24;
 
@@ -122,22 +126,24 @@ function renderReceiptPdf({ receiptNumber, greetingName, firstRowLabel, firstRow
   });
 }
 
-// PDF sent to the contractor — shows the full order total charged.
+// PDF sent to the contractor — shows the full order total charged. TradeLink's
+// commission is NOT shown on the contractor's copy.
 export function contractorReceiptPdf({ receiptNumber, contractorName, tradeName, siteName,
-  displayDate, actualHours, workersNo, hourlyRate, orderSum, feePercent, feeDollars }) {
+  displayDate, actualHours, workersNo, hourlyRate, orderSum }) {
   return renderReceiptPdf({
     receiptNumber,
     greetingName:  contractorName ?? 'Contractor',
     firstRowLabel: 'Trade Pro',
     firstRowValue: tradeName,
-    siteName, displayDate, actualHours, workersNo, hourlyRate, orderSum, feePercent, feeDollars,
-    feeSign:     '',
+    siteName, displayDate, actualHours, workersNo, hourlyRate, orderSum,
+    showFee:     false,
     totalLabel:  'Total Charged',
     totalAmount: orderSum,
   });
 }
 
-// PDF sent to the trade pro — shows their payout after the platform fee.
+// PDF sent to the trade pro — shows only what they were paid: no job total and
+// no TradeLink commission.
 export function tradeReceiptPdf({ receiptNumber, tradeName, contractorName, siteName,
   displayDate, actualHours, workersNo, hourlyRate, orderSum, feePercent, feeDollars, payoutAmount }) {
   return renderReceiptPdf({
@@ -146,6 +152,8 @@ export function tradeReceiptPdf({ receiptNumber, tradeName, contractorName, site
     firstRowLabel: 'Contractor',
     firstRowValue: contractorName ?? '—',
     siteName, displayDate, actualHours, workersNo, hourlyRate, orderSum, feePercent, feeDollars,
+    showFee:        false,
+    showOrderTotal: false,
     feeSign:     '-',
     totalLabel:  'Total Paid to You',
     totalAmount: payoutAmount,

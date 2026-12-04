@@ -109,15 +109,43 @@ describe('Payment approval after the deposit hold expired', () => {
 });
 
 describe('Payment approval when the deposit cannot be charged for another reason', () => {
-  it('warns the contractor instead of silently leaving the payout unsent', async () => {
+  // N4 — this used to answer "approved" (with a warning): the work order was
+  // created and the request deleted BEFORE the capture, nothing ever tried the
+  // capture again, the trade pro was never paid, and the contractor could
+  // neither approve again (404) nor delete the project. Now nothing is approved
+  // until the deposit is really charged, and the contractor can simply retry.
+  it('approves nothing when the deposit cannot be charged, and says so', async () => {
     await setup();
     stripeMock.paymentIntents.capture.mockRejectedValueOnce(new Error('card declined on capture'));
 
     const res = await approve();
 
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(502);
+    expect(res.body.code).toBe('deposit_capture_failed');
+    expect(res.body.message).toMatch(/nothing was approved/i);
     expect(stripeMock.transfers.create).not.toHaveBeenCalled();
-    const stages = (res.body.warnings ?? []).map((w) => w.stage);
-    expect(stages).toContain('deposit_unavailable');
+    expect(await WorkHoursOrder.countDocuments()).toBe(0);
+    // the request is still there, waiting — not deleted, not stuck "in progress"
+    const still = await Message.findById(pending._id).lean();
+    expect(still).toMatchObject({ type: 'payment', status: 'pending' });
+    expect(still.processingAt ?? null).toBeNull();
+  });
+
+  it('…and the next attempt goes through: charged once, paid once', async () => {
+    await setup();
+    stripeMock.paymentIntents.capture.mockRejectedValueOnce(new Error('card declined on capture'));
+    expect((await approve()).status).toBe(502);
+
+    const res = await approve();
+
+    expect(res.status).toBe(200);
+    expect(res.body.warnings).toBeUndefined();
+    expect(stripeMock.transfers.create).toHaveBeenCalledOnce();
+    expect(stripeMock.transfers.create).toHaveBeenCalledWith(expect.objectContaining({
+      amount: PAYOUT * 100, source_transaction: 'ch_test_deposit',
+    }));
+    expect(await WorkHoursOrder.countDocuments()).toBe(1);
+    expect(await WorkHoursOrder.findOne().lean()).toMatchObject({ paymentStatus: 'paid', transferred_sum: PAYOUT });
+    expect(await Message.findById(pending._id)).toBeNull();
   });
 });

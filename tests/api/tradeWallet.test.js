@@ -42,7 +42,10 @@ describe('GET /api/trade/wallet', () => {
     expect(res.body).toMatchObject({ hasAccount: true, available: 360, pending: 50, earned: 720, onHold: 360 });
     expect(res.body.bank).toEqual({ last4: '6789', bankName: 'STRIPE TEST BANK', status: 'new' });
     expect(res.body.jobs).toHaveLength(2);
-    expect(res.body.jobs[0]).toMatchObject({ date: '2026-11-21', project: 'Downtown Tower', contractor: 'Acme Builders', total: 400, fee: 40, amount: 360, status: 'on_hold' });
+    expect(res.body.jobs[0]).toMatchObject({ date: '2026-11-21', project: 'Downtown Tower', contractor: 'Acme Builders', amount: 360, status: 'on_hold' });
+    // The wallet shows what the pro earns — not the job total or TradeLink's commission
+    expect(res.body.jobs[0]).not.toHaveProperty('total');
+    expect(res.body.jobs[0]).not.toHaveProperty('fee');
     expect(res.body.jobs[1].status).toBe('in_wallet');
     // Balance is read from the pro's OWN account
     expect(stripeMock.balance.retrieve).toHaveBeenCalledWith({ stripeAccount: 'acct_w' });
@@ -681,5 +684,21 @@ describe('POST /api/trade/wallet/payout — bank change protection', () => {
     // …and the hash is not handed to the Stripe account helper
     const wallet = await request(app).get('/api/trade/wallet').set(asTrade(pro));
     expect(JSON.stringify(wallet.body)).not.toMatch(/\$2[aby]\$/);
+  });
+});
+
+describe('GET /api/trade/wallet — failed payouts', () => {
+  it('passes on why the bank sent a payout back', async () => {
+    const pro = await createTradePro({ stripeAccountId: 'acct_w' });
+    stripeMock.payouts.list.mockResolvedValue({ data: [
+      { id: 'po_bad', amount: 924_900, status: 'failed', created: 1796376000, arrival_date: 1796376000,
+        failure_code: 'no_account', failure_message: 'No bank account could be located with those details.' },
+      { id: 'po_ok', amount: 1_000, status: 'paid', created: 1796300000, arrival_date: 1796300000 },
+    ] });
+
+    const res = await request(app).get('/api/trade/wallet').set(asTrade(pro));
+    expect(res.status).toBe(200);
+    expect(res.body.payouts[0]).toMatchObject({ id: 'po_bad', status: 'failed', failureCode: 'no_account', failureMessage: expect.stringMatching(/No bank account/) });
+    expect(res.body.payouts[1]).toMatchObject({ id: 'po_ok', status: 'paid', failureCode: null, failureMessage: null });
   });
 });

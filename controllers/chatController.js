@@ -5,9 +5,16 @@ import Message from '../models/Message.js';
 import { uploadChatFile as cloudinaryUploadChatFile } from '../utils/cloudinary.js';
 import { parseChatKey, checkChatAccess, chatRoom, chatFilter, DIRECT } from '../utils/chatAccess.js';
 import { roomFor } from '../utils/realtime.js';
+import { chatRef } from '../utils/chatSocket.js';
 import path from 'path';
 
 const callerOf = (req) => ({ userId: req.userId, userType: req.userType });
+
+// The chat as the caller may see it. The stored chat carries the project's real
+// name (for the contractor); a trade pro the contractor has not confirmed yet
+// gets "City · ZIP" instead — the same rule as everywhere else.
+const chatFor = (chat, access) =>
+  (chat && access.site ? { ...chat, siteName: access.siteLabel ?? '' } : chat);
 
 /** Returns the chat for this key, creating it (empty) the first time. */
 async function findOrCreateChat(key, siteName = '') {
@@ -34,7 +41,7 @@ export async function getOrCreateChat(req, res, next) {
     if (!access.ok) return res.status(access.status).json({ message: access.message });
 
     const chat = await findOrCreateChat(key, access.site?.name ?? '');
-    res.json({ chat });
+    res.json({ chat: chatFor(chat, access) });
   } catch (err) {
     next(err);
   }
@@ -87,6 +94,7 @@ export async function uploadChatFile(req, res, next) {
         fileName:  saved.fileName,
         fileType:  saved.fileType,
         timestamp: saved.timestamp,
+        ...chatRef(key),   // which chat this is for — see utils/chatSocket.js
       });
       io.to(roomFor('contractor', key.contractorId)).to(roomFor('trade', key.tradeProId))
         .emit('chat:changed', { siteId: key.roomSite });
@@ -109,7 +117,7 @@ export async function getTradeChat(req, res, next) {
     if (!access.ok) return res.status(access.status).json({ message: access.message });
 
     const chat = await findOrCreateChat(key, access.site?.name ?? '');
-    res.json({ chat, contractorId: key.contractorId });
+    res.json({ chat: chatFor(chat, access), contractorId: key.contractorId });
   } catch (err) {
     next(err);
   }

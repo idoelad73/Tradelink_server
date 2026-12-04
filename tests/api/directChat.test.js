@@ -52,6 +52,9 @@ describe('Direct chat — REST', () => {
     const site = await createSite(contractor);
     const otherSite = await createSite(other);
 
+    // The trade pro has something to do with the project (they applied) —
+    // without that the chat is refused, see chatProjectLink.test.js
+    await Message.create({ site: site._id, contractor: contractor._id, tradePro: pro._id, type: 'application', status: 'pending', senderType: 'trade', tradeName: 'Painter' });
     expect((await request(app).get(`/api/chat/trade/${site._id}`).set(asTrade(pro))).status).toBe(200);
     expect((await request(app).get(`/api/chat/${contractor._id}/${pro._id}/${otherSite._id}`).set(asContractor(contractor))).status).toBe(403);
   });

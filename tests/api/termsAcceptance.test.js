@@ -44,13 +44,15 @@ describe('Terms acceptance — contractor registration', () => {
     expect(saved.termsAcceptedAt.getFullYear()).not.toBe(2001);
   });
 
-  it('leaves both fields null when no version is sent', async () => {
-    const body = contractorBody();
-    await request(app).post('/api/auth/register/contractor').send(body);
+  // O13 — the app requires the checkbox; the API used to create the account without it
+  it.each([undefined, '', '   ', null])('refuses a sign-up without the terms (%j) and creates no account', async (termsVersion) => {
+    const body = contractorBody(termsVersion === undefined ? {} : { termsVersion });
+    const res = await request(app).post('/api/auth/register/contractor').send(body);
 
-    const saved = await Contractor.findOne({ email: body.email }).lean();
-    expect(saved.termsVersion).toBeNull();
-    expect(saved.termsAcceptedAt).toBeNull();
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('terms_required');
+    expect(res.body.message).toMatch(/accept the Terms of Service/i);
+    expect(await Contractor.findOne({ email: body.email })).toBeNull();
   });
 });
 
@@ -73,5 +75,19 @@ describe('Terms acceptance — trade registration', () => {
     const saved = await TradePro.findOne({ email }).lean();
     expect(saved.termsVersion).toBe('2026-10-18');
     expect(saved.termsAcceptedAt).toBeInstanceOf(Date);
+  });
+
+  it('refuses a sign-up without the terms and creates no account (O13)', async () => {
+    const email = `t${Date.now()}${Math.random().toString(36).slice(2)}@test.local`;
+
+    const res = await request(app)
+      .post('/api/auth/register/trade')
+      .field('fullName', 'Pat Tradesman').field('email', email).field('password', 'Abcdefg!')
+      .field('phone', '5550200').field('address', '2 Main St, New York, NY')
+      .field('professionality', 'Painter').field('hourlyRate', '50').field('zip', '10001').field('employmentType', 'self_employed');
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('terms_required');
+    expect(await TradePro.findOne({ email })).toBeNull();
   });
 });

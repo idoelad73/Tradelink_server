@@ -21,6 +21,8 @@ try {
     message:  { message: 'Too many payment attempts — please try again later' },
     standardHeaders: true,
     legacyHeaders:   false,
+    // Same rule as middleware/rateLimit.js: not applied to the test suite
+    skip: () => process.env.NODE_ENV === 'test',
   });
 } catch {
   console.warn('[stripe routes] express-rate-limit not installed — rate limiting disabled. Run: npm install express-rate-limit');

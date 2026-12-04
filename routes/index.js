@@ -9,7 +9,8 @@ import { getAllTradeRates } from '../utils/tradeRates.js';
 import { siteLocationLabel, resolveSiteLocation } from '../utils/siteLocation.js';
 import { commissionReport } from '../utils/commissionReport.js';
 import { mergeAdminTrades } from '../utils/adminSiteTrades.js';
-import { validHourlyRate } from '../utils/hourlyRate.js';
+import { validHourlyRate, acceptableHourlyRate } from '../utils/hourlyRate.js';
+import { cleanTradeName, TRADE_NAME_MESSAGE } from '../utils/tradeName.js';
 
 import authRoutes       from './auth.js';
 import contractorRoutes from './contractor.js';
@@ -237,7 +238,19 @@ router.patch('/admin/tradepros/:id', protect, adminOnly, async (req, res, next) 
     const { fullName, professionality, email, hourlyRate } = req.body;
     const update = {};
     if (fullName        !== undefined) update.fullName        = fullName;
-    if (professionality !== undefined) update.professionality = professionality;
+    if (professionality !== undefined) {
+      const tradeName = cleanTradeName(professionality);
+      if (tradeName) {
+        update.professionality = tradeName;
+      } else {
+        // Unchanged old value: the other fields can still be edited
+        const current = await TradePro.findById(req.params.id).select('professionality').lean();
+        if (!current) return res.status(404).json({ message: 'Trade professional not found' });
+        if (current.professionality !== professionality) {
+          return res.status(400).json({ code: 'trade_required', message: TRADE_NAME_MESSAGE });
+        }
+      }
+    }
     if (email           !== undefined) update.email           = email;
 
     // The hourly rate can be changed, never removed — the booking deposit and
@@ -253,8 +266,8 @@ router.patch('/admin/tradepros/:id', protect, adminOnly, async (req, res, next) 
         if (validHourlyRate(current.hourlyRate)) {
           return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate can\'t be removed. Enter a number above $0.' });
         }
-      } else if (!validHourlyRate(hourlyRate)) {
-        return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate must be a number above $0 (up to $1,000).' });
+      } else if (!acceptableHourlyRate(hourlyRate)) {
+        return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate must be between $1 and $1,000 (dollars and cents).' });
       } else {
         update.hourlyRate = Number(hourlyRate);
       }

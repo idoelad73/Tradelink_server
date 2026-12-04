@@ -1,0 +1,157 @@
+import Message from '../models/Message.js';
+import WorkHoursOrder from '../models/WorkHoursOrder.js';
+
+/**
+ * Deposit ledger — who owns which part of a card hold.
+ *
+ * A contractor places ONE card hold for a project, and that hold can cover
+ * several bookings (several trade pros). It used to be recorded under one trade
+ * pro only, for the whole amount:
+ *   • that pro's approval took the whole hold, including the others' part;
+ *   • the other pros had "no deposit": their full job was charged again to the
+ *     contractor's saved card, and their clock said "no deposit held".
+ *
+ * Now every booking the hold covers gets its own deposit record (a `payment` /
+ * `deposited` Message) carrying ITS share:
+ *
+ *   min_deposit        the share, in dollars
+ *   deposit_returned   the part of the share already given back to the contractor
+ *   used               the part taken by approved work = Σ order.deposit_sum of
+ *                      the orders that point at this record (never stored twice)
+ *   remaining          share − used − returned
+ *
+ * Older data ("pool"): a hold recorded under one trade pro for the whole
+ * project. Every booking the hold was stamped on draws from that one record,
+ * first come first served — nobody is charged twice, nothing is split.
+ */
+
+export const BOOKING_TYPES = ['approval', 'worker_offer'];
+// Booking / deposit statuses that mean "a card hold is in place (or was charged)"
+export const DEPOSIT_HELD  = ['held', 'captured'];
+
+export const toCents = (dollars) => Math.round((Number(dollars) || 0) * 100);
+
+/**
+ * Splits one hold (cents) between the bookings it covers.
+ * `weights` are the bookings' own deposit amounts in dollars. When they add up
+ * to the hold they are used as they are. When some bookings have no amount on
+ * record and the others leave room, the known ones keep theirs and the rest of
+ * the hold goes to the unknown ones. Otherwise the hold is divided in the same
+ * proportions (equally when no amount is known). Always sums to totalCents.
+ */
+export function splitDepositCents(totalCents, weights) {
+  const n = weights.length;
+  if (!n) return [];
+  const w   = weights.map((x) => Math.max(0, toCents(x)));
+  const sum = w.reduce((s, x) => s + x, 0);
+  if (sum === totalCents) return w;
+
+  const unknown = w.map((x, i) => (x === 0 ? i : -1)).filter((i) => i >= 0);
+  if (unknown.length && unknown.length < n && sum < totalCents) {
+    const rest   = totalCents - sum;
+    const each   = Math.floor(rest / unknown.length);
+    const shares = [...w];
+    unknown.forEach((i, k) => { shares[i] = each + (k < rest - each * unknown.length ? 1 : 0); });
+    return shares;
+  }
+
+  const basis    = sum > 0 ? w : w.map(() => 1);
+  const basisSum = sum > 0 ? sum : n;
+  const shares   = basis.map((x) => Math.floor((totalCents * x) / basisSum));
+  let left = totalCents - shares.reduce((s, x) => s + x, 0);
+  // leftover cents go to the largest remainders first
+  const order = basis
+    .map((x, i) => ({ i, rem: (totalCents * x) % basisSum }))
+    .sort((a, b) => b.rem - a.rem || a.i - b.i);
+  for (let k = 0; left > 0; k = (k + 1) % n, left--) shares[order[k].i] += 1;
+  return shares;
+}
+
+/**
+ * The deposit record that pays for one trade pro's hours on one job.
+ *   { record, shared: false }  the booking's own record
+ *   { record, shared: true }   older data: the project's single record, kept
+ *                              under another trade pro
+ *   null                       no deposit
+ */
+export async function findDepositFor({ tradeId, siteId, contractorId, date }) {
+  const own = await Message.find({
+    tradePro: tradeId, site: siteId ?? null, contractor: contractorId, type: 'payment', status: 'deposited',
+  }).sort({ createdAt: -1 }).lean();
+
+  if (own.length) {
+    const live = own.filter((m) => !['expired', 'released'].includes(m.depositStatus));
+    const record = (date && own.find((m) => m.requestedDate === date)) || live[0] || own[0];
+    return { record, shared: false };
+  }
+
+  if (siteId) {
+    const booking = await Message.findOne({
+      tradePro: tradeId, site: siteId, contractor: contractorId,
+      type: { $in: BOOKING_TYPES }, stripeDepositIntentId: { $ne: null },
+    }).sort({ createdAt: -1 }).lean();
+    if (booking) {
+      const record = await Message.findOne({
+        site: siteId, contractor: contractorId, type: 'payment', status: 'deposited',
+        stripeDepositIntentId: booking.stripeDepositIntentId,
+      }).lean();
+      if (record) return { record, shared: true };
+    }
+  }
+  return null;
+}
+
+/**
+ * Where one deposit record stands, in cents.
+ *   mode 'ledger'  the record is one booking's own share
+ *   mode 'pool'    older data: one record shared by the whole project
+ *   piUsedCents    everything approved work has taken from the hold so far
+ */
+export async function depositAccount(record, { shared = false } = {}) {
+  const piId       = record.stripeDepositIntentId ?? null;
+  const shareCents = toCents(record.min_deposit);
+
+  let mode = record.deposit_returned != null ? 'ledger' : null;
+  if (!mode) {
+    const covers = piId
+      ? await Message.countDocuments({ stripeDepositIntentId: piId, type: { $in: BOOKING_TYPES } })
+      : 0;
+    mode = (shared || covers > 1) ? 'pool' : 'ledger';
+  }
+
+  const orders = piId
+    ? await WorkHoursOrder.find({ contractor_id: record.contractor, stripePaymentIntentId: piId, status: 'approved' })
+        .select('order_sum deposit_sum depositMessageId trade_id').lean()
+    : [];
+  // An order from before deposit_sum existed drew (at most) its whole amount
+  const drawn = (o) => toCents(o.deposit_sum ?? o.order_sum);
+  const mine  = mode === 'pool'
+    ? orders
+    : orders.filter((o) => (o.depositMessageId
+        ? String(o.depositMessageId) === String(record._id)
+        : String(o.trade_id) === String(record.tradePro)));
+
+  const usedCents     = Math.min(shareCents, mine.reduce((s, o) => s + drawn(o), 0));
+  const returnedCents = Math.min(shareCents - usedCents, toCents(record.deposit_returned));
+  return {
+    mode, piId, shareCents, usedCents, returnedCents,
+    remainingCents: Math.max(0, shareCents - usedCents - returnedCents),
+    piUsedCents:    orders.reduce((s, o) => s + drawn(o), 0),
+  };
+}
+
+/** What the OTHER bookings covered by the same hold still have left, in cents. */
+export async function siblingsRemainingCents(record) {
+  if (!record.stripeDepositIntentId) return 0;
+  const siblings = await Message.find({
+    stripeDepositIntentId: record.stripeDepositIntentId, type: 'payment', status: 'deposited',
+    _id: { $ne: record._id },
+  }).lean();
+  let sum = 0;
+  for (const s of siblings) sum += (await depositAccount(s)).remainingCents;
+  return sum;
+}
+
+/** Records that part of a share went back to the contractor (no live-update noise). */
+export const setDepositReturned = (recordId, cents) =>
+  Message.collection.updateOne({ _id: recordId }, { $set: { deposit_returned: cents / 100 } });

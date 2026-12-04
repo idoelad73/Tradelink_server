@@ -5,13 +5,16 @@ import morgan from 'morgan';
 import router from './routes/index.js';
 import { handleWebhook } from './routes/stripe.js';
 import { errorHandler } from './middleware/errorHandler.js';
+import { trustProxySetting, proxyCheck } from './utils/trustProxy.js';
 
 const app = express();
 
-// Behind Render's reverse proxy — trust exactly one hop so `req.ip` is the real
-// client address. Required for the auth rate limiters to key per client rather
-// than per proxy (and for any X-Forwarded-For reads).
-app.set('trust proxy', 1);
+// Behind Render's reverse proxy — trust exactly one hop (by default) so `req.ip`
+// is the real client address. Required for the auth rate limiters to key per
+// client rather than per proxy. TRUST_PROXY changes the number when another
+// proxy is put in front — see utils/trustProxy.js.
+app.set('trust proxy', trustProxySetting());
+app.use(proxyCheck());
 
 // ── Stripe webhook — MUST be registered with express.raw() BEFORE express.json()
 // Stripe sends a raw Buffer; express.json() would corrupt it and break signature

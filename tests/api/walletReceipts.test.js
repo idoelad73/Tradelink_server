@@ -132,6 +132,18 @@ describe('receipts when owed job money is delivered from the wallet', () => {
 
   it('an order that already has receipts is not given a second set', async () => {
     const { c, tp, order } = await owedJob();
+    const base = { order_id: order._id, contractor_id: c._id, trade_id: tp._id, order_sum: 400, fee_sum: 40, payment_sum: 360 };
+    await Receipt.create({ ...base, receipt_number: 'C000777', receipt_type: 'contractor' });
+    await Receipt.create({ ...base, receipt_number: 'T000777', receipt_type: 'trade' });
+
+    await payout(tp);
+
+    expect((await receiptsOf(order)).map((r) => r.receipt_number)).toEqual(['C000777', 'T000777']);
+    expect(receiptMails()).toHaveLength(0);
+  });
+
+  it('N29 — an order with only ONE of its two receipts gets the missing one, never a second of the same kind', async () => {
+    const { c, tp, order } = await owedJob();
     await Receipt.create({
       order_id: order._id, contractor_id: c._id, trade_id: tp._id, receipt_number: 'C000777', receipt_type: 'contractor',
       order_sum: 400, fee_sum: 40, payment_sum: 360,
@@ -139,8 +151,11 @@ describe('receipts when owed job money is delivered from the wallet', () => {
 
     await payout(tp);
 
-    expect((await receiptsOf(order)).map((r) => r.receipt_number)).toEqual(['C000777']);
-    expect(receiptMails()).toHaveLength(0);
+    const receipts = await receiptsOf(order);
+    expect(receipts.map((r) => r.receipt_type)).toEqual(['contractor', 'trade']);
+    expect(receipts[0].receipt_number).toBe('C000777');
+    expect(receiptMails()).toHaveLength(1);
+    expect(receiptMails()[0].to).toBe(tp.email);
   });
 
   it('the money was already at Stripe and only the record was behind → receipts are issued too', async () => {

@@ -63,6 +63,21 @@ const workHoursOrderSchema = new Schema(
     stripePaymentIntentId: { type: String, default: null }, // deposit PI that was captured
     stripeTransferId:      { type: String, default: null }, // transfer to trade pro's account
     stripeOveragePaymentIntentId: { type: String, default: null }, // extra charge above the deposit (or full charge when the hold expired)
+    // How much of order_sum was taken from the deposit, and from which deposit
+    // record (one booking's share of a hold — utils/depositLedger.js).
+    // null = order from before this was recorded.
+    deposit_sum:      { type: Number, default: null },
+    depositMessageId: { type: Schema.Types.ObjectId, ref: 'Message', default: null },
+    // An extra amount too small to charge (under Stripe's $0.50 minimum) that
+    // TradeLink did not bill: order_sum is what the contractor actually paid.
+    waived_sum:       { type: Number, default: 0 },
+    // The hours request (pending payment Message) this order was created from —
+    // one request can never produce two orders.
+    paymentRequestId: { type: Schema.Types.ObjectId, default: null },
+    // Set while the approval that created this order is still sending its
+    // transfers; cleared when it has recorded the result. The wallet leaves
+    // such an order alone for a short while (tradeWalletController).
+    settlingAt:       { type: Date, default: null },
     paymentStatus: {
       type:    String,
       enum:    ['unpaid', 'pending', 'paid', 'failed'],
@@ -79,6 +94,14 @@ const workHoursOrderSchema = new Schema(
     receiptSent: { type: Boolean, default: false }, // true once receipt email sent to contractor
     // Why a payout could not be sent (bank not connected / unverified / Stripe
     // rejected). Drives the "check your bank account" prompt on the trade side.
+    // How many times Stripe has REFUSED the wallet's attempt to deliver this
+    // order's owed money. Part of the request's idempotency key: Stripe keeps a
+    // refusal for about a day and answers a repeat of the same key with it, so
+    // without a new key the order stayed stuck after the cause was gone.
+    settleAttempts:      { type: Number, default: 0 },
+    // Set when the order is marked paid from the Wallet, cleared once both
+    // receipts exist — a failed receipt is tried again (utils/receipts.js).
+    receiptsPending:     { type: Boolean, default: false },
     payoutBlockedCode:   { type: String, default: null },
     payoutBlockedReason: { type: String, default: null },
   },
@@ -87,6 +110,12 @@ const workHoursOrderSchema = new Schema(
 
 workHoursOrderSchema.index({ contractor_id: 1, createdAt: -1 });
 workHoursOrderSchema.index({ trade_id: 1,     createdAt: -1 });
+// One hours request → one order, enforced by the database as well (orders from
+// before paymentRequestId existed have none and are not part of the index).
+workHoursOrderSchema.index(
+  { paymentRequestId: 1 },
+  { name: 'one_order_per_payment_request', unique: true, partialFilterExpression: { paymentRequestId: { $type: 'objectId' } } }
+);
 
 /**
  * Pre-save hook — synchronous (no async, uses next callback).

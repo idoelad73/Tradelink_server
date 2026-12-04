@@ -45,6 +45,20 @@ const messageSchema = new Schema(
       enum:    ['pending', 'held', 'captured', 'released', 'expired'],
       default: null,
     },
+    // Deposit records (type 'payment', status 'deposited') only. One record =
+    // ONE booking's share of a card hold (min_deposit). deposit_returned is the
+    // part of that share already given back to the contractor (released when the
+    // hold was captured, or refunded). null = record from before shares existed
+    // — see utils/depositLedger.js.
+    deposit_returned: { type: Number, default: null },
+
+    // Hours awaiting approval (type 'payment', status 'pending') only:
+    //   processingAt     — an approve/reject is running on this request right now
+    //                      (the lock that stops the same request being paid twice)
+    //   overageIntentId  — the extra payment created for this request, so a retry
+    //                      reuses it instead of charging the contractor again
+    processingAt:    { type: Date,   default: null },
+    overageIntentId: { type: String, default: null },
 
     status: {
       type:    String,

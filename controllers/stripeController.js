@@ -4,6 +4,7 @@ import Contractor     from '../models/Contractor.js';
 import TradePro       from '../models/TradePro.js';
 import Message        from '../models/Message.js';
 import { issueOrderReceipts } from '../utils/receipts.js';
+import { BOOKING_TYPES, DEPOSIT_HELD } from '../utils/depositLedger.js';
 
 // Platform fee % read from .env — e.g. STRIPE_PLATFORM_FEE_PERCENT=5  means 5%
 const PLATFORM_FEE_PERCENT = parseFloat(process.env.STRIPE_PLATFORM_FEE_PERCENT ?? '0');
@@ -48,23 +49,45 @@ export async function createDepositIntent(req, res, next) {
     }
 
     const amountCents = Math.round(amt * 100);
-    const msgFilter   = isDirect
+
+    // The bookings this hold is FOR: the ones that have no deposit yet.
+    //
+    // A project can get a second trade pro after the first one's deposit was
+    // already placed. This used to look at every message on the project, find
+    // the first hold, CANCEL it (releasing the first trade pro's deposit) and
+    // wipe the deposit ids off the whole project. A hold that is on record as
+    // held is never touched here any more — the new hold is only for the
+    // bookings that still need one.
+    const targets = await Message.find(isDirect
       ? { _id: messageId, contractor: req.userId }
-      : { site: siteId,  contractor: req.userId };
+      : { site: siteId, contractor: req.userId, type: { $in: BOOKING_TYPES }, status: 'approved', depositStatus: { $nin: DEPOSIT_HELD } }
+    ).select('stripeDepositIntentId depositStatus').lean();
 
-    // Reuse an existing valid PI if one exists, otherwise cancel the stale one
-    const existingMsg = await Message.findOne({
-      ...msgFilter,
-      stripeDepositIntentId: { $ne: null },
-    }).lean();
+    if (isDirect && targets[0] && DEPOSIT_HELD.includes(targets[0].depositStatus)) {
+      return res.status(409).json({ code: 'deposit_already_held', message: 'A deposit is already held for this booking.' });
+    }
+    if (!isDirect && !targets.length) {
+      const anyBooking = await Message.exists({ site: siteId, contractor: req.userId, type: { $in: BOOKING_TYPES }, status: 'approved' });
+      if (anyBooking) {
+        return res.status(409).json({ code: 'deposit_already_held', message: 'A deposit is already held for every booking on this project.' });
+      }
+    }
+    const targetIds = targets.map((t) => t._id);
 
-    if (existingMsg?.stripeDepositIntentId) {
+    // A payment started earlier for these bookings and never finished: reuse it
+    // when it is for the same amount, otherwise cancel it.
+    const staleIds = [...new Set(targets.map((t) => t.stripeDepositIntentId).filter(Boolean))];
+    for (const staleId of staleIds) {
+      // Also stamped on a booking whose deposit IS held → a live hold, leave it alone
+      if (await Message.exists({ stripeDepositIntentId: staleId, depositStatus: { $in: DEPOSIT_HELD } })) continue;
       try {
-        const existing = await stripe.paymentIntents.retrieve(existingMsg.stripeDepositIntentId);
+        const existing = await stripe.paymentIntents.retrieve(staleId);
         console.log(`[createDepositIntent] found existing PI ${existing.id} status=${existing.status}`);
         const reusable = ['requires_payment_method', 'requires_confirmation', 'requires_action'];
-        if (reusable.includes(existing.status) && existing.payment_method_types?.includes('card')) {
+        if (staleIds.length === 1 && reusable.includes(existing.status)
+            && existing.payment_method_types?.includes('card') && existing.amount === amountCents) {
           console.log(`[createDepositIntent] reusing valid PI`);
+          await Message.updateMany({ _id: { $in: targetIds } }, { stripeDepositIntentId: existing.id, depositStatus: 'pending' });
           return res.json({ clientSecret: existing.client_secret, amount: amt });
         }
         if (!['succeeded', 'canceled'].includes(existing.status)) {
@@ -74,7 +97,9 @@ export async function createDepositIntent(req, res, next) {
       } catch (e) {
         console.log(`[createDepositIntent] could not retrieve existing PI: ${e.message}`);
       }
-      await Message.updateMany(msgFilter, { $unset: { stripeDepositIntentId: '', depositStatus: '' } });
+    }
+    if (staleIds.length) {
+      await Message.updateMany({ _id: { $in: targetIds } }, { $unset: { stripeDepositIntentId: '', depositStatus: '' } });
     }
 
     const refKey = isDirect ? String(messageId) : String(siteId);
@@ -97,13 +122,9 @@ export async function createDepositIntent(req, res, next) {
 
     console.log(`[createDepositIntent] PI created — id=${paymentIntent.id} status=${paymentIntent.status} amountCents=${amountCents}`);
 
-    // Stamp the PI ID onto relevant messages
-    const stampFilter = isDirect
-      ? { _id: messageId, contractor: req.userId }
-      : { site: siteId, contractor: req.userId, type: { $in: ['approval', 'worker_offer'] }, status: 'approved' };
-
+    // Stamp the PI ID onto the bookings it is for — and only those
     const stampResult = await Message.updateMany(
-      stampFilter,
+      { _id: { $in: targetIds } },
       { stripeDepositIntentId: paymentIntent.id, depositStatus: 'pending' }
     );
     console.log(`[createDepositIntent] stamped ${stampResult.modifiedCount}/${stampResult.matchedCount} messages`);

@@ -13,10 +13,17 @@ import jwt from 'jsonwebtoken';
 import { uploadPhoto } from '../utils/cloudinary.js';
 import { geocodeAddress } from '../utils/geocode.js';
 import { getWorkersCommitted } from '../utils/workerSlots.js';
-import { isPastDate } from '../utils/dateKeys.js';
-import { validHourlyRate } from '../utils/hourlyRate.js';
-import { relocateTradePro, saveTradeProLocation, usesLiveGps } from '../utils/tradeProLocation.js';
+import { isPastDate, clientToday } from '../utils/dateKeys.js';
+import { validHourlyRate, acceptableHourlyRate, isRateOutOfRange, RATE_RANGE_MESSAGE } from '../utils/hourlyRate.js';
+import { saveTradeProLocation, usesLiveGps, hasNoPosition, retryMissingPosition } from '../utils/tradeProLocation.js';
 import { owedDollars } from '../utils/orderPayout.js';
+import { exactCaseInsensitive } from '../utils/escapeRegex.js';
+import { cleanTradeName, TRADE_NAME_MESSAGE } from '../utils/tradeName.js';
+import { receiptIdFilter, receiptTextFilter } from '../utils/receiptFilters.js';
+import { retryPendingReceipts } from '../utils/receipts.js';
+import { cleanText, requireText, validZip, ZIP_MESSAGE } from '../utils/requiredText.js';
+import { searchRadius } from '../utils/searchRadius.js';
+import { cleanWorkingHours } from '../utils/workingHours.js';
 
 // Force BSON Double so MongoDB stores as Float64, not Int32
 const toDouble = (v) => new mongoose.mongo.Double(parseFloat(v));
@@ -154,25 +161,61 @@ export async function getMe(req, res, next) {
 // PATCH /api/trade/me
 export async function updateMe(req, res, next) {
   try {
-    const { fullName, phone, address, professionality, hourlyRate, locationConsent, employmentType } = req.body;
+    const { fullName, phone, address, city, state, zip, professionality, hourlyRate, locationConsent, employmentType } = req.body;
     const updates = {};
-    // Optional work type — '' clears it
+    // Work type is mandatory, as at sign-up: it can be changed, not cleared
+    // ('' used to clear it here).
     if (employmentType !== undefined) {
-      if (employmentType && !EMPLOYMENT_TYPES.includes(employmentType)) {
-        return res.status(400).json({ message: 'Employment type must be "self_employed" or "subcontractor".' });
+      if (!EMPLOYMENT_TYPES.includes(employmentType)) {
+        return res.status(400).json({ code: 'work_type_required', message: 'Please choose your work type: "self_employed" or "subcontractor".' });
       }
-      updates.employmentType = employmentType || null;
+      updates.employmentType = employmentType;
     }
-    if (fullName        !== undefined) updates.fullName        = fullName;
-    if (phone           !== undefined) updates.phone           = phone;
-    if (address         !== undefined) updates.address         = address;
-    if (professionality !== undefined) updates.professionality = professionality;
+    // Name and phone are mandatory: spaces-only is not a value
+    const required = {};
+    if (fullName !== undefined) required.fullName = [fullName, 'Full name'];
+    if (phone    !== undefined) required.phone    = [phone, 'Phone'];
+    const checked = requireText(required);
+    if (checked.error) return res.status(400).json(checked.error);
+    Object.assign(updates, checked.values);
+
+    // Address: street, city and state are optional; the ZIP is mandatory (it
+    // places the pro on the map), so it can be changed but not emptied.
+    if (address !== undefined) updates.address = cleanText(address);
+    if (city    !== undefined) updates.city    = cleanText(city).slice(0, 80);
+    if (state   !== undefined) {
+      const st = cleanText(state).toUpperCase();
+      if (st && !/^[A-Z]{2}$/.test(st)) {
+        return res.status(400).json({ code: 'state_invalid', field: 'state', message: 'State must be a 2-letter code, for example NY.' });
+      }
+      updates.state = st;
+    }
+    if (zip !== undefined) {
+      if (!validZip(zip)) return res.status(400).json({ code: 'zip_required', field: 'zip', message: ZIP_MESSAGE });
+      updates.zip = String(zip).trim();
+    }
+    if (professionality !== undefined) {
+      const tradeName = cleanTradeName(professionality);
+      if (tradeName) {
+        updates.professionality = tradeName;
+      } else {
+        // Trade Info sends the whole form back: an old account whose stored
+        // trade would not pass today can still save its other fields.
+        const current = await TradePro.findById(req.userId).select('professionality').lean();
+        if (!current || current.professionality !== professionality) {
+          return res.status(400).json({ code: 'trade_required', message: TRADE_NAME_MESSAGE });
+        }
+      }
+    }
     if (hourlyRate !== undefined) {
       // Can be changed, not removed — bookings and deposits need it
-      if (!validHourlyRate(hourlyRate)) {
+      if (!validHourlyRate(hourlyRate) && !isRateOutOfRange(hourlyRate)) {
         return res.status(400).json({ code: 'hourly_rate_required', message: 'Your hourly rate must be a number above $0.' });
       }
-      updates.hourlyRate = parseFloat(hourlyRate);
+      if (!acceptableHourlyRate(hourlyRate)) {
+        return res.status(400).json({ code: 'hourly_rate_required', message: RATE_RANGE_MESSAGE });
+      }
+      updates.hourlyRate = Number(hourlyRate);
     }
     if (locationConsent !== undefined) updates.locationConsent = locationConsent === true || locationConsent === 'true';
 
@@ -181,9 +224,7 @@ export async function updateMe(req, res, next) {
       updates.photo = result.secure_url;
     }
 
-    const before = updates.address !== undefined
-      ? await TradePro.findById(req.userId).select('address').lean()
-      : null;
+    const before = await TradePro.findById(req.userId).select('address city state zip locationConsent location').lean();
 
     let trade = await TradePro.findByIdAndUpdate(
       req.userId,
@@ -193,8 +234,18 @@ export async function updateMe(req, res, next) {
 
     // New address → move the pro's map position to it, unless live GPS is
     // driving their position (production with location sharing on)
-    if (before && trade && before.address !== trade.address && (!usesLiveGps() || !trade.locationConsent)) {
-      if (await relocateTradePro(req.userId)) trade = await TradePro.findById(req.userId);
+    const addressChanged = before && trade && ['address', 'city', 'state', 'zip'].some(
+      (k) => updates[k] !== undefined && (before[k] ?? '') !== (trade[k] ?? ''));
+    // Sharing switched off → back to the registered address. The pro used to
+    // stay at their last GPS point, for as long as they kept sharing off.
+    // (Only 'live' mode ever moves a pro away from their address.)
+    const sharingTurnedOff = usesLiveGps() && before && trade && before.locationConsent === true && trade.locationConsent === false;
+    if (trade && (
+      (addressChanged && (!usesLiveGps() || !trade.locationConsent)) ||
+      sharingTurnedOff ||
+      hasNoPosition(before)   // the sign-up lookup failed: every save tries again
+    )) {
+      if (await retryMissingPosition(req.userId)) trade = await TradePro.findById(req.userId);
     }
     // Same masking as GET /me — this response carries the bookings snapshot too.
     const tradeObj = trade.toObject();
@@ -319,7 +370,7 @@ export async function approveBooking(req, res) {
       const updateResult = await Site.updateOne(
         {
           _id: resolvedSiteId,
-          'tradesNeeded.name': { $regex: new RegExp(`^${tradeKey}$`, 'i') },
+          'tradesNeeded.name': exactCaseInsensitive(tradeKey),
         },
         { $set: siteSet }
       );
@@ -370,6 +421,15 @@ export async function updateLocation(req, res, next) {
     if (la < -90 || la > 90 || ln < -180 || ln > 180)
       return res.status(400).json({ message: 'lat must be between -90 and 90, and lng between -180 and 180' });
 
+    // Only with the pro's SAVED consent. The Trade Info switch used to send the
+    // position the moment it was flipped — before Save, so Cancel left the pro
+    // moved (and their position recorded) while sharing was still "off".
+    const pro = await TradePro.findById(req.userId).select('locationConsent').lean();
+    if (!pro) return res.status(404).json({ message: 'Trade pro not found' });
+    if (!pro.locationConsent) {
+      return res.json({ message: 'Location sharing is off — position not saved', saved: false });
+    }
+
     // Always kept as "last seen". In 'live' mode (production) it also moves the
     // pro on the map — they drive between jobs. In 'address' mode (testing)
     // the map position stays at their registered address.
@@ -378,7 +438,7 @@ export async function updateLocation(req, res, next) {
       { $set: { lastSeenLocation: { lat: la, lng: ln, at: new Date() } } },
     );
     if (usesLiveGps()) await saveTradeProLocation(req.userId, { lat: la, lng: ln });
-    res.json({ message: 'Location updated' });
+    res.json({ message: 'Location updated', saved: true });
   } catch (err) {
     next(err);
   }
@@ -487,7 +547,10 @@ export async function getScheduleBookings(req, res, next) {
     const rank = { worker_offer: 2, application: 1, availability: 1 };
     const bestByKey = new Map();
     for (const m of messages) {
-      const key = `${m.site?._id ?? `direct:${m.contractor}`}_${m.requestedDate}_${(m.tradeName || '').toLowerCase()}`;
+      // A request saved without a trade name is for the pro's own trade — the
+      // same name approveMessage() puts on the worker offer that follows it.
+      const tradeKey = (m.tradeName || trade?.professionality || '').toLowerCase();
+      const key = `${m.site?._id ?? `direct:${m.contractor}`}_${m.requestedDate}_${tradeKey}`;
       const existing = bestByKey.get(key);
       if (!existing || (rank[m.type] ?? 0) > (rank[existing.type] ?? 0)) {
         bestByKey.set(key, m);
@@ -565,6 +628,9 @@ export async function approveMessage(req, res, next) {
     // Mark availability message as approved + save workers chosen by trade pro
     msg.status         = 'approved';
     msg.workersOffered = workersOffered;
+    // Keep the trade name on the request too, so it always pairs up with the
+    // worker offer created below (older requests were saved without one).
+    if (!msg.tradeName && tradeName) msg.tradeName = tradeName;
     await msg.save();
 
     if (msg.site) {
@@ -705,18 +771,24 @@ export async function findJobs(req, res, next) {
     const pro = await TradePro.findById(req.userId).select('professionality location hourlyRate bookings');
     if (!pro) return res.status(404).json({ message: 'Trade pro not found' });
 
-    const [lng, lat] = pro.location.coordinates;
-    if (lng === 0 && lat === 0) {
-      return res.status(422).json({ message: 'no_location' });
+    let [lng, lat] = pro.location?.coordinates ?? [0, 0];
+    if (hasNoPosition(pro)) {
+      // The address lookup failed at sign-up — try again before giving up
+      const found = await retryMissingPosition(req.userId);
+      if (!found) return res.status(422).json({ message: 'no_location' });
+      ({ lat, lng } = found);
     }
 
-    const { distance = '25', unit = 'mi', minGrade: rawMinGrade } = req.query;
-    const meters = unit === 'km'
-      ? parseFloat(distance) * 1000
-      : parseFloat(distance) * 1609.344;
+    const { distance, unit = 'mi', minGrade: rawMinGrade } = req.query;
+    // Empty distance → 25 (it used to be a server error); not a number → a clear 400
+    const radius = searchRadius(distance, unit);
+    if (radius.error) return res.status(400).json(radius.error);
+    const { meters } = radius;
     const minGrade = rawMinGrade ? parseInt(rawMinGrade, 10) : 0;
     // Optional project type filter — anything else means "any type"
     const siteType = ['residential', 'commercial'].includes(req.query.siteType) ? req.query.siteType : null;
+    // The user's own calendar day (see utils/dateKeys.js clientToday)
+    const today = clientToday(req.query.today);
 
     const professionality = pro.professionality;
 
@@ -741,7 +813,7 @@ export async function findJobs(req, res, next) {
       'location.coordinates': [0, 0],
       tradesNeeded: {
         $elemMatch: {
-          name:     { $regex: new RegExp(`^${professionality}$`, 'i') },
+          name:     exactCaseInsensitive(professionality),
           assigned: false,
         },
       },
@@ -772,7 +844,7 @@ export async function findJobs(req, res, next) {
             ...(siteType && { type: siteType }),
             tradesNeeded: {
               $elemMatch: {
-                name:     { $regex: new RegExp(`^${professionality}$`, 'i') },
+                name:     exactCaseInsensitive(professionality),
                 assigned: false,
               },
             },
@@ -811,7 +883,7 @@ export async function findJobs(req, res, next) {
       );
       if (tradeEntry?.requiredDate && bookedDates.has(tradeEntry.requiredDate)) return false;
       // Jobs whose date has already passed are no longer relevant
-      if (isPastDate(tradeEntry?.requiredDate)) return false;
+      if (isPastDate(tradeEntry?.requiredDate, undefined, today)) return false;
 
       // Optional minimum contractor grade — mirrors the contractor-side trade
       // rating filter: graded contractors must meet the bar, while ungraded ones
@@ -871,6 +943,7 @@ export async function applyToJob(req, res, next) {
   try {
     const { siteId } = req.params;
     const { lang = 'en', date, workers_no } = req.body;
+    const today = clientToday(req.body?.today);   // the user's own calendar day
 
     const [pro, site] = await Promise.all([
       TradePro.findById(req.userId).select('fullName professionality photo hourlyRate email'),
@@ -890,7 +963,7 @@ export async function applyToJob(req, res, next) {
 
     // A job whose date has passed can't be applied to (the search hides them;
     // this also covers a stale page or a direct API call)
-    if (isPastDate(tradeEntry.requiredDate) || isPastDate(date)) {
+    if (isPastDate(tradeEntry.requiredDate, undefined, today) || isPastDate(date, undefined, today)) {
       return res.status(410).json({ expired: true, message: "This job's date has already passed." });
     }
 
@@ -969,19 +1042,33 @@ export async function applyToJob(req, res, next) {
 // GET /api/trade/receipts
 export async function getMyReceipts(req, res, next) {
   try {
-    const { contractorName, siteName, dateFrom, dateTo } = req.query;
+    const { contractorName, siteName, contractorId, siteId, dateFrom, dateTo } = req.query;
+
+    // A receipt that could not be issued when the job was paid from the wallet
+    // is tried again before the list is read
+    await retryPendingReceipts({ trade_id: req.userId });
 
     const filter = { trade_id: req.userId, receipt_type: 'trade' };
 
-    if (contractorName) filter.contractor_name = { $regex: contractorName.trim(), $options: 'i' };
-    if (siteName)       filter.site_name       = { $regex: siteName.trim(),       $options: 'i' };
+    // Ids from the pickers (a renamed company keeps its receipts); free text is
+    // matched literally — see utils/receiptFilters.js
+    const contractorIn = receiptIdFilter(contractorId), siteIn = receiptIdFilter(siteId);
+    if (contractorIn) filter.contractor_id = contractorIn;
+    if (siteIn)       filter.site_id       = siteIn;
+    const contractorText = receiptTextFilter(contractorName), siteText = receiptTextFilter(siteName);
+    if (contractorText) filter.contractor_name = contractorText;
+    if (siteText)       filter.site_name       = siteText;
     if (dateFrom || dateTo) {
       filter.date = {};
       if (dateFrom) filter.date.$gte = dateFrom;
       if (dateTo)   filter.date.$lte = dateTo;
     }
 
-    const receipts = await Receipt.find(filter).sort({ createdAt: -1 }).lean();
+    // The pro sees what they were paid — not the job total or TradeLink's commission
+    const receipts = await Receipt.find(filter)
+      .select({ fee_sum: 0, order_sum: 0 })
+      .sort({ createdAt: -1 })
+      .lean();
     res.json({ receipts });
   } catch (err) {
     next(err);
@@ -1517,11 +1604,16 @@ export async function submitContractorGrade(req, res, next) {
 // ── PATCH /trade/working-hours ────────────────────────────────────────────────
 export async function updateWorkingHours(req, res, next) {
   try {
+    // Only the days that were sent are changed. The whole week used to be
+    // replaced by whatever arrived — an empty value wiped all seven days.
+    const cleaned = cleanWorkingHours(req.body?.workingHours);
+    if (cleaned.error) return res.status(400).json(cleaned.error);
     const trade = await TradePro.findByIdAndUpdate(
       req.userId,
-      { $set: { workingHours: req.body.workingHours } },
-      { new: true }
+      { $set: cleaned.set },
+      { new: true, runValidators: true }
     );
+    if (!trade) return res.status(404).json({ message: 'Trade pro not found' });
     res.json({ workingHours: trade.workingHours });
   } catch (err) {
     next(err);

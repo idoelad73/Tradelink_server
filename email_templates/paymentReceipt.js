@@ -36,16 +36,24 @@ function receiptShell({ greetingName, pdfAttached = true, receiptNumber }) {
 </body></html>`;
 }
 
+// What a receipt calls a job that has no project (Quick Search booking).
+export const DIRECT_BOOKING_LABEL = 'Direct booking';
+// Never a dash in the subject line ("Payment Receipt — — — TradeLink").
+const jobLabel = (siteName) => {
+  const text = typeof siteName === 'string' ? siteName.trim() : '';
+  return text && text !== '—' ? text : DIRECT_BOOKING_LABEL;
+};
+
 // Sent to the contractor.
 export function contractorReceiptEmail({ contractorName, tradeName, siteName, pdfAttached, receiptNumber }) {
-  const subject = `🧾 Payment Receipt — ${tradeName} · ${siteName} — TradeLink`;
+  const subject = `🧾 Payment Receipt — ${tradeName} · ${jobLabel(siteName)} — TradeLink`;
   const html = receiptShell({ greetingName: contractorName ?? 'Contractor', pdfAttached, receiptNumber });
   return { subject, html };
 }
 
 // Sent to the trade pro.
 export function tradeReceiptEmail({ tradeName, siteName, pdfAttached, receiptNumber }) {
-  const subject = `🧾 Payment Receipt — ${siteName} — TradeLink`;
+  const subject = `🧾 Payment Receipt — ${jobLabel(siteName)} — TradeLink`;
   const html = receiptShell({ greetingName: tradeName, pdfAttached, receiptNumber });
   return { subject, html };
 }

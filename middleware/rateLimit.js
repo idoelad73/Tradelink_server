@@ -1,4 +1,4 @@
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 
 // Rate limiters for the authentication surface (QA finding #2: login, register
 // and password-reset had no throttling, leaving them open to brute force,
@@ -17,14 +17,47 @@ const base = {
   skip: () => process.env.NODE_ENV === 'test',
 };
 
-// Login + registration: stop credential stuffing / account-spam without locking
-// a real user out over a couple of typos.
+const TOO_MANY = { success: false, message: 'Too many attempts — please try again in a few minutes.' };
+
+// Registration: stop account-spam. Per IP. (Its own counter — it used to share
+// one with the logins.)
 export const authLimiter = rateLimit({
   ...base,
   windowMs: 15 * 60 * 1000, // 15 minutes
   limit:    10,
-  message:  { success: false, message: 'Too many attempts — please try again in a few minutes.' },
+  message:  TOO_MANY,
 });
+
+// Login: stop password guessing without locking out people who merely share an
+// address (an office, a mobile carrier — or everybody, if the proxy setup makes
+// all requests look alike). The old rule was 10 requests per address, and
+// successful logins counted: ten colleagues signing in used it up.
+//   • only FAILED logins count;
+//   • 10 failures per address + email — guessing one account's password;
+//   • 100 failures per address — one address trying many accounts.
+export const LOGIN_FAILS_PER_ACCOUNT = 10;
+export const LOGIN_FAILS_PER_IP      = 100;
+
+const loginEmail = (req) => String(req.body?.email ?? '').toLowerCase().trim().slice(0, 200);
+
+export function createLoginLimiters(overrides = {}) {
+  const common = {
+    ...base,
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    skipSuccessfulRequests: true,
+    message: TOO_MANY,
+    ...overrides,
+  };
+  return [
+    rateLimit({ ...common, limit: LOGIN_FAILS_PER_IP }),
+    rateLimit({
+      ...common,
+      limit: LOGIN_FAILS_PER_ACCOUNT,
+      keyGenerator: (req) => `${ipKeyGenerator(req.ip)}|${loginEmail(req)}`,
+    }),
+  ];
+}
+export const loginLimiter = createLoginLimiters();
 
 // Wallet payout / bank change: the request that can move a trade pro's money and
 // that checks their password. Counted per ACCOUNT (not per IP — an attacker with

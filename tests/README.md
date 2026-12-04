@@ -17,6 +17,7 @@ npm run test:api   # tests/api only
 | `setup.js` | Env vars, module mocks, in-memory Mongo lifecycle. Runs before every file. |
 | `mocks/stripe.js` | Controllable fake of `utils/stripe.js` with happy-path defaults. |
 | `helpers/factories.js` | Document builders + JWT helpers (`asContractor`, `asTrade`). |
+| `helpers/stripeLedger.js` | `useStripeLedger()` — an in-memory Stripe on top of `mocks/stripe.js`: PaymentIntents keep their state between calls (hold → capture / partial capture → refund; payment created → paid → reused). For tests that follow money over several requests. |
 | `unit/` | Pure logic — no HTTP. |
 | `api/` | Real Express routes driven through Supertest. |
 

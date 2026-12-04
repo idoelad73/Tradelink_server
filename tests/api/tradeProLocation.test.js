@@ -20,7 +20,7 @@ const register = (extra = {}) => {
   let req = request(app).post('/api/auth/register/trade')
     .field('fullName', 'Wallet Test').field('email', email).field('password', 'Abcdefg!')
     .field('phone', '5550200').field('address', '175 Fifth Avenue').field('city', 'New York')
-    .field('state', 'NY').field('zip', '10010').field('professionality', 'Painter').field('hourlyRate', '50').field('employmentType', 'self_employed');
+    .field('state', 'NY').field('zip', '10010').field('professionality', 'Painter').field('hourlyRate', '50').field('employmentType', 'self_employed').field('termsVersion', '2026-10-18');
   for (const [k, v] of Object.entries(extra)) req = req.field(k, v);
   return req.then((res) => ({ res, email }));
 };
@@ -172,7 +172,9 @@ describe('both modes', () => {
   });
 
   it('saving Trade Info without an address change does not re-geocode', async () => {
-    const pro = await createTradePro();
+    // (a pro who HAS a map position — one without is looked up again on every
+    // save, see locationFixes.test.js)
+    const pro = await createTradePro({ location: { type: 'Point', coordinates: [NY.lng, NY.lat] } });
     vi.mocked(geocodeAddress).mockClear();
     await request(app).patch('/api/trade/me').set(asTrade(pro)).send({ hourlyRate: 60 });
     expect(vi.mocked(geocodeAddress)).not.toHaveBeenCalled();

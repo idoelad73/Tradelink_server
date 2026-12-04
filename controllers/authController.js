@@ -6,10 +6,13 @@ import TradePro, { EMPLOYMENT_TYPES } from '../models/TradePro.js';
 import Contractor from '../models/Contractor.js';
 import { uploadPhoto, uploadDocument } from '../utils/cloudinary.js';
 import { ensureTradeStripeAccount } from '../utils/tradeStripeAccount.js';
-import { locateByAddress, usesLiveGps } from '../utils/tradeProLocation.js';
-import { validHourlyRate } from '../utils/hourlyRate.js';
+import { locateByAddress, usesLiveGps, hasNoPosition, retryMissingPosition } from '../utils/tradeProLocation.js';
+import { validHourlyRate, acceptableHourlyRate, isRateOutOfRange, RATE_RANGE_MESSAGE } from '../utils/hourlyRate.js';
 import { sendMail } from '../utils/mailer.js';
 import { validatePassword } from '../utils/passwordPolicy.js';
+import { cleanTradeName, TRADE_NAME_MESSAGE } from '../utils/tradeName.js';
+import { cleanText, requireText, validZip, ZIP_MESSAGE, acceptedTerms, TERMS_MESSAGE } from '../utils/requiredText.js';
+import { cleanExpertise, EXPERTISE_MESSAGE } from '../utils/expertise.js';
 
 // Force BSON Double so MongoDB stores as Float64, not Int32
 const toDouble = (v) => new mongoose.mongo.Double(parseFloat(v));
@@ -117,9 +120,27 @@ export async function registerTrade(req, res, next) {
     const pw = validatePassword(password);
     if (!pw.ok) return res.status(400).json({ message: pw.message });
 
+    // The app requires the Terms checkbox — so does the API
+    const terms = acceptedTerms(termsVersion);
+    if (!terms) return res.status(400).json({ code: 'terms_required', message: TERMS_MESSAGE });
+
+    // Name and phone: spaces-only is not a value
+    const text = requireText({ fullName: [fullName, 'Full name'], phone: [phone, 'Phone'] });
+    if (text.error) return res.status(400).json(text.error);
+
     // Hourly rate is required — bookings, deposits and pay are all calculated from it
-    if (!validHourlyRate(hourlyRate)) {
+    if (!validHourlyRate(hourlyRate) && !isRateOutOfRange(hourlyRate)) {
       return res.status(400).json({ code: 'hourly_rate_required', message: 'Please enter your hourly rate (a number above $0).' });
+    }
+    // …and a real one: $1 to $1,000, whole cents (0.001 used to be accepted)
+    if (!acceptableHourlyRate(hourlyRate)) {
+      return res.status(400).json({ code: 'hourly_rate_required', message: RATE_RANGE_MESSAGE });
+    }
+
+    // The trade is matched against the trades projects need — a plain name only
+    const tradeName = cleanTradeName(professionality);
+    if (!tradeName) {
+      return res.status(400).json({ code: 'trade_required', message: TRADE_NAME_MESSAGE });
     }
 
     // Work type is required: 'self_employed' | 'subcontractor'
@@ -128,8 +149,8 @@ export async function registerTrade(req, res, next) {
     }
 
     // ZIP is required (it places the pro on the map); street, city and state are optional
-    if (!/^\d{5}(-\d{4})?$/.test(String(zip ?? '').trim())) {
-      return res.status(400).json({ code: 'zip_required', message: 'Please enter a valid 5-digit ZIP code.' });
+    if (!validZip(zip)) {
+      return res.status(400).json({ code: 'zip_required', message: ZIP_MESSAGE });
     }
 
     if (await emailInUse(email)) {
@@ -166,11 +187,11 @@ export async function registerTrade(req, res, next) {
     }
 
     const user = await TradePro.create({
-      fullName, email, password, phone, address: address || '',
-      city: city || '', state: (state || '').toUpperCase(), zip: String(zip).trim(),
-      professionality,
+      fullName: text.values.fullName, email, password, phone: text.values.phone, address: cleanText(address),
+      city: cleanText(city), state: cleanText(state).toUpperCase(), zip: String(zip).trim(),
+      professionality: tradeName,
       employmentType,
-      hourlyRate: parseFloat(hourlyRate),
+      hourlyRate: Number(hourlyRate),
       photo, licenseDoc, insuranceDoc, cv,
       locationConsent: consent,
       location: {
@@ -181,8 +202,8 @@ export async function registerTrade(req, res, next) {
       },
       // Stamped server-side: the client sends which version it displayed, but
       // the timestamp must not be client-supplied.
-      termsVersion:    termsVersion || null,
-      termsAcceptedAt: termsVersion ? new Date() : null,
+      termsVersion:    terms,
+      termsAcceptedAt: new Date(),
     });
 
     // Post-create: force coordinate BSON type to Double using raw collection API.
@@ -217,7 +238,9 @@ export async function registerTrade(req, res, next) {
       }
     }
 
-    await sendToken(user, 'trade', 201, res);
+    // No map position (the address could not be found): the pro is told now,
+    // instead of silently being invisible to contractors. Retried at login.
+    await sendToken(user, 'trade', 201, res, hasCoords ? {} : { locationMissing: true });
   } catch (err) {
     next(err);
   }
@@ -243,7 +266,11 @@ export async function loginTrade(req, res, next) {
       $inc: { loginCount: 1 },
     });
 
-    await sendToken(user, 'trade', 200, res);
+    // Still no map position from sign-up → look the address up again
+    let locationMissing = false;
+    if (hasNoPosition(user)) locationMissing = !(await retryMissingPosition(user._id));
+
+    await sendToken(user, 'trade', 200, res, locationMissing ? { locationMissing: true } : {});
   } catch (err) {
     next(err);
   }
@@ -313,6 +340,18 @@ export async function registerContractor(req, res, next) {
     const pw = validatePassword(password);
     if (!pw.ok) return res.status(400).json({ message: pw.message });
 
+    // The app requires the Terms checkbox — so does the API
+    const terms = acceptedTerms(termsVersion);
+    if (!terms) return res.status(400).json({ code: 'terms_required', message: TERMS_MESSAGE });
+
+    // Company, phone and address: spaces-only is not a value
+    const text = requireText({
+      companyName: [companyName, 'Company name'],
+      phone:       [phone, 'Phone'],
+      address:     [address, 'Address'],
+    });
+    if (text.error) return res.status(400).json(text.error);
+
     if (await emailInUse(email)) {
       return res.status(409).json({ message: 'Email already registered' });
     }
@@ -331,13 +370,19 @@ export async function registerContractor(req, res, next) {
       }
     }
 
+    // At least one area of expertise, as on the sign-up screen
+    expertiseArr = cleanExpertise(expertiseArr);
+    if (!expertiseArr.length) {
+      return res.status(400).json({ code: 'expertise_required', message: EXPERTISE_MESSAGE });
+    }
+
     const user = await Contractor.create({
-      companyName, email, password, phone, address,
+      ...text.values, email, password,
       expertise: expertiseArr,
       // Stamped server-side: the client sends which version it displayed, but
       // the timestamp must not be client-supplied.
-      termsVersion:    termsVersion || null,
-      termsAcceptedAt: termsVersion ? new Date() : null,
+      termsVersion:    terms,
+      termsAcceptedAt: new Date(),
     });
 
     await sendToken(user, 'contractor', 201, res);

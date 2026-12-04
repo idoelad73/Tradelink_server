@@ -8,7 +8,7 @@ import TradePro from '../../models/TradePro.js';
 
 const BASE = {
   fullName: 'Field Test', password: 'Abcdefg!', phone: '5550200', professionality: 'Painter',
-  employmentType: 'self_employed', hourlyRate: '50', zip: '10001',
+  employmentType: 'self_employed', hourlyRate: '50', zip: '10001', termsVersion: '2026-10-18',
 };
 const register = (overrides = {}, omit = []) => {
   const email = `t${Date.now()}${Math.random().toString(36).slice(2)}@test.local`;

@@ -13,7 +13,7 @@ import { createContractor } from '../helpers/factories.js';
 
 const body = (password, email) => ({
   companyName: 'Long Pw Co', email, password, phone: '5550100',
-  address: '1 Main St, New York, NY 10001', expertise: '[]',
+  address: '1 Main St, New York, NY 10001', expertise: '["Residential Construction"]', termsVersion: '2026-10-18',
 });
 const register = (password, email) => request(app).post('/api/auth/register/contractor').send(body(password, email));
 const login    = (email, password) => request(app).post('/api/auth/login/contractor').send({ email, password });

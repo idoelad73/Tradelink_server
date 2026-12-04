@@ -14,7 +14,7 @@ const register = (extra = {}) => {
     .field('password',        'Abcdefg!')
     .field('phone',           '5550200')
     .field('address',         '2 Main St, New York, NY')
-    .field('professionality', 'Painter').field('hourlyRate', '50').field('zip', '10001');
+    .field('professionality', 'Painter').field('hourlyRate', '50').field('zip', '10001').field('termsVersion', '2026-10-18');
   for (const [k, v] of Object.entries(extra)) req = req.field(k, v);
   return req.then((res) => ({ res, email }));
 };
@@ -67,7 +67,7 @@ describe('GET /contractor/sites/:id/find-trades — employmentType', () => {
 });
 
 describe('PATCH /trade/me — existing pros can set their work type', () => {
-  it('sets, clears and rejects bad values', async () => {
+  it('sets and changes it; it cannot be cleared (O13); bad values are refused', async () => {
     const pro = await createTradePro();
     const patch = (employmentType) =>
       request(app).patch('/api/trade/me').set(asTrade(pro)).send({ employmentType });
@@ -75,10 +75,17 @@ describe('PATCH /trade/me — existing pros can set their work type', () => {
     expect((await patch('self_employed')).status).toBe(200);
     expect((await TradePro.findById(pro._id).lean()).employmentType).toBe('self_employed');
 
-    expect((await patch('')).status).toBe(200);
-    expect((await TradePro.findById(pro._id).lean()).employmentType).toBeNull();
+    expect((await patch('subcontractor')).status).toBe(200);
+    expect((await TradePro.findById(pro._id).lean()).employmentType).toBe('subcontractor');
 
+    // Mandatory at sign-up → it can be changed here, never emptied
+    for (const empty of ['', null]) {
+      const res = await patch(empty);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('work_type_required');
+    }
     expect((await patch('employee')).status).toBe(400);
+    expect((await TradePro.findById(pro._id).lean()).employmentType).toBe('subcontractor');
   });
 });
 

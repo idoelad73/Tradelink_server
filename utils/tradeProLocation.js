@@ -56,6 +56,30 @@ export async function saveTradeProLocation(tradeProId, { lat, lng }) {
   );
 }
 
+/**
+ * True while a pro has no map position: sign-up stores the placeholder [0,0]
+ * when the address lookup fails. Such a pro is invisible in contractor search
+ * and can't use find-jobs.
+ */
+export function hasNoPosition(pro) {
+  const [lng, lat] = pro?.location?.coordinates ?? [];
+  return !Number.isFinite(lng) || !Number.isFinite(lat) || (lng === 0 && lat === 0);
+}
+
+/**
+ * The lookup that failed at sign-up was never tried again — one network hiccup
+ * left the pro off the map for good. Called at login, on a Trade Info save and
+ * by find-jobs. → { lat, lng } | null (null = still not found). Never throws.
+ */
+export async function retryMissingPosition(tradeProId) {
+  try {
+    return await relocateTradePro(tradeProId);
+  } catch (err) {
+    console.error(`[location] retry for trade pro ${tradeProId} failed: ${err.message}`);
+    return null;
+  }
+}
+
 /** Re-geocodes the pro's stored address and saves it. → { lat, lng } | null */
 export async function relocateTradePro(tradeProId) {
   const pro = await TradePro.findById(tradeProId).select('address city state zip').lean();

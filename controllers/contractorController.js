@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import Contractor from '../models/Contractor.js';
 import Site, { findDuplicateTradeName } from '../models/Site.js';
 import { exactCaseInsensitive } from '../utils/escapeRegex.js';
+import { receiptIdFilter, receiptTextFilter } from '../utils/receiptFilters.js';
+import { retryPendingReceipts } from '../utils/receipts.js';
 import TradeGrade, { GRADE_NAMES_MAP } from '../models/TradeGrade.js';
 import { parseGrade, normaliseReviewText, sanitisePhotoUrls, canEditGrade } from '../utils/gradeValidation.js';
 import { deliverMail, deliverMailWarning } from '../utils/safeMail.js';
@@ -70,15 +72,34 @@ import { contractorDepositHeldEmail, tradeDepositHeldEmail } from '../email_temp
 import { verifyCanReceiveTransfers } from '../utils/payoutReadiness.js';
 import { validHourlyRate, NO_RATE_MESSAGE } from '../utils/hourlyRate.js';
 import { validJobHours, findTradeWithoutHours, HOURS_REQUIRED_MESSAGE, NO_HOURS_MESSAGE } from '../utils/jobHours.js';
-import { verifyOveragePayment, OVERAGE_NOT_VERIFIED_MESSAGE } from '../utils/overagePayment.js';
+import { verifyOveragePayment, inspectStoredOveragePayment, releaseOveragePayment, OVERAGE_NOT_VERIFIED_MESSAGE } from '../utils/overagePayment.js';
 import { logStripeError } from '../utils/stripeErrors.js';
+import { splitDepositCents, findDepositFor, depositAccount, siblingsRemainingCents, setDepositReturned, toCents } from '../utils/depositLedger.js';
+import { BOOKING_TYPES, DEPOSIT_HELD } from '../utils/depositLedger.js';
+import { requireText } from '../utils/requiredText.js';
+import { parseExpertise, cleanExpertise, EXPERTISE_MESSAGE } from '../utils/expertise.js';
+import { searchRadius } from '../utils/searchRadius.js';
+
+const TRADES_REQUIRED_MESSAGE = 'A project needs at least one trade.';
 
 // What the two sides are told when Stripe refuses a step of the payout. Stripe's
 // own error text goes to the server log only (see utils/stripeErrors.js) — these
 // sentences are also saved on the order and emailed.
 const TRANSFER_FAILED_FOR_CONTRACTOR = 'The payment provider could not send this payment to the trade professional. The work is approved and the amount is still owed — TradeLink will deliver it.';
 const TRANSFER_FAILED_FOR_TRADE      = 'Our payment provider could not deliver this payment to your wallet yet. It is still owed to you and will be delivered the next time you press Payout in your Wallet.';
-const CAPTURE_FAILED_FOR_CONTRACTOR  = 'The deposit could not be charged by the payment provider. The work is approved; the payment to the trade professional may be delayed.';
+
+// Approval answers that mean "nothing was approved — try again" (each has a `code`)
+const APPROVAL_IN_PROGRESS_MESSAGE = 'This request is already being processed. Please wait a moment — it will not be paid twice.';
+const AMOUNT_CHANGED_MESSAGE       = 'The amount for these hours has changed since you opened the page. Nothing was approved — please check the new total and approve again.';
+const DEPOSIT_CHECK_FAILED_MESSAGE = 'We could not check your deposit with the payment provider right now. Nothing was approved — please try again in a moment.';
+const CAPTURE_FAILED_MESSAGE       = 'Your deposit could not be charged by the payment provider right now. Nothing was approved — please try again in a moment.';
+const PAYMENT_PROCESSING_MESSAGE   = 'Your payment for this job is still being processed. Nothing was approved yet — please try again in a minute.';
+
+// An approval holds its lock on the request for at most this long; after that a
+// new attempt may take over (the first one died half-way).
+const APPROVAL_LOCK_MS = 2 * 60 * 1000;
+// Stripe refuses card charges below $0.50
+const STRIPE_MIN_CHARGE_CENTS = 50;
 
 const PLATFORM_FEE_PERCENT = parseFloat(process.env.STRIPE_PLATFORM_FEE_PERCENT ?? '0');
 
@@ -99,11 +120,23 @@ export async function updateMe(req, res, next) {
   try {
     const { companyName, phone, address, expertise } = req.body;
     const updates = {};
-    if (companyName !== undefined) updates.companyName = companyName;
-    if (phone       !== undefined) updates.phone       = phone;
-    if (address     !== undefined) updates.address     = address;
-    if (expertise   !== undefined) {
-      updates.expertise = Array.isArray(expertise) ? expertise : JSON.parse(expertise);
+    // Company, phone and address are mandatory: spaces-only is not a value
+    const required = {};
+    if (companyName !== undefined) required.companyName = [companyName, 'Company name'];
+    if (phone       !== undefined) required.phone       = [phone, 'Phone'];
+    if (address     !== undefined) required.address     = [address, 'Address'];
+    const checked = requireText(required);
+    if (checked.error) return res.status(400).json(checked.error);
+    Object.assign(updates, checked.values);
+
+    // Expertise: at least one, as at sign-up. Text that is not a list used to
+    // crash this request (a server error); an empty list used to be saved.
+    if (expertise !== undefined) {
+      const list = parseExpertise(expertise);
+      if (list === null) return res.status(400).json({ code: 'expertise_invalid', message: 'expertise must be a JSON array' });
+      const cleaned = cleanExpertise(list);
+      if (!cleaned.length) return res.status(400).json({ code: 'expertise_required', message: EXPERTISE_MESSAGE });
+      updates.expertise = cleaned;
     }
 
     const contractor = await Contractor.findByIdAndUpdate(
@@ -135,6 +168,10 @@ export async function createSite(req, res, next) {
     }
 
     const tradesArr = tradesNeeded ? normalizeTrades(tradesNeeded) : [];
+    // A project needs at least one trade (the Add Project screen requires it)
+    if (!tradesArr.length) {
+      return res.status(400).json({ code: 'trades_required', message: TRADES_REQUIRED_MESSAGE });
+    }
 
     // Every trade needs its job hours — the deposit is workers × rate × hours.
     const noHours = findTradeWithoutHours(tradesArr);
@@ -182,13 +219,25 @@ export async function getSites(req, res, next) {
       depositedMsgs.map(m => [`${m.site}::${m.tradeName}`, m.min_deposit ?? null])
     );
 
+    // Approved bookings that still have no deposit — e.g. a second pro of the
+    // same trade booked after the first one's deposit. Such a trade is not
+    // "deposit held" yet, so the dashboard asks for the missing deposit.
+    const unpaid = await Message.find({
+      contractor:    req.userId,
+      site:          { $ne: null },
+      type:          { $in: BOOKING_TYPES },
+      status:        'approved',
+      depositStatus: { $nin: DEPOSIT_HELD },
+    }).select('site tradeName').lean();
+    const unpaidKeys = new Set(unpaid.map(m => `${m.site}::${m.tradeName}`));
+
     const sitesWithDeposit = sites.map(s => {
       const obj = s.toObject();
       obj.tradesNeeded = (obj.tradesNeeded || []).map(tr => {
         const key = `${obj._id}::${tr.name}`;
         return {
           ...tr,
-          depositHeld:   heldMap.has(key),
+          depositHeld:   heldMap.has(key) && !unpaidKeys.has(key),
           depositAmount: heldMap.get(key) ?? null,
         };
       });
@@ -212,6 +261,22 @@ export async function getSite(req, res, next) {
   }
 }
 
+const LOCKED_TRADE_FIELDS = ['budgetType', 'maxAmount', 'totalHours', 'workers_no', 'requiredDate'];
+const TRADE_BOOKED_MESSAGE = (name) =>
+  `${name} is already booked, so it can't be changed or removed. Contact the trade pro first if the job has to change.`;
+
+// Trades (lower-case names) on a project that already have a booked pro
+async function bookedTradeNames(siteId, contractorId, trades = []) {
+  const names = new Set(trades.filter((t) => t.assigned).map((t) => t.name?.toLowerCase()));
+  const msgs = await Message.find({ site: siteId, contractor: contractorId, type: { $in: BOOKING_TYPES }, status: 'approved' })
+    .select('tradeName tradePro').populate('tradePro', 'professionality').lean();
+  for (const m of msgs) {
+    const n = (m.tradeName || m.tradePro?.professionality || '').toLowerCase();
+    if (n) names.add(n);
+  }
+  return names;
+}
+
 // PATCH /api/contractor/sites/:id
 export async function updateSite(req, res, next) {
   try {
@@ -223,6 +288,10 @@ export async function updateSite(req, res, next) {
     if (status       !== undefined) updates.status  = status;
     if (tradesNeeded !== undefined) {
       updates.tradesNeeded = normalizeTrades(tradesNeeded);
+      // …and keeps at least one: Manage Trades could save an empty list
+      if (!updates.tradesNeeded.length) {
+        return res.status(400).json({ code: 'trades_required', message: TRADES_REQUIRED_MESSAGE });
+      }
 
       // Every new or edited trade needs its job hours (deposit = workers × rate
       // × hours). A trade that was saved without hours before this rule and is
@@ -232,6 +301,23 @@ export async function updateSite(req, res, next) {
       const noHours = findTradeWithoutHours(updates.tradesNeeded, before.tradesNeeded);
       if (noHours !== null) {
         return res.status(400).json({ code: 'job_hours_required', tradeName: noHours, message: HOURS_REQUIRED_MESSAGE(noHours) });
+      }
+
+      // A trade with a booked pro is locked: its date, hours, workers and budget
+      // are what the pro agreed to and what the deposit was priced on.
+      const locked = await bookedTradeNames(req.params.id, req.userId, before.tradesNeeded);
+      const changed = (before.tradesNeeded || []).find((old) => {
+        if (!locked.has(old.name?.toLowerCase())) return false;
+        const now = updates.tradesNeeded.find((t) => t.name?.toLowerCase() === old.name.toLowerCase());
+        if (!now) return true;
+        // Booked before job hours were required: the hours (and their budget)
+        // can still be added — the deposit can't be priced without them. The
+        // date and workers the pro agreed to stay locked.
+        const fields = Number(old.totalHours) > 0 ? LOCKED_TRADE_FIELDS : ['workers_no', 'requiredDate'];
+        return fields.some((f) => String(now[f] ?? '') !== String(old[f] ?? ''));
+      });
+      if (changed) {
+        return res.status(409).json({ code: 'trade_booked', tradeName: changed.name, message: TRADE_BOOKED_MESSAGE(changed.name) });
       }
     }
 
@@ -616,6 +702,10 @@ export async function requestWorkPlanDate(req, res, next) {
       site:          site._id || req.params.id,
       contractor:    req.userId,
       requestedDate: requiredDate,
+      // Without the trade name the pro's calendar could not tell that this
+      // request and the worker offer that follows it are the same job, and
+      // showed the day twice (one "pending", one "booked").
+      tradeName:     tradeEntry.name,
       status:        'pending',
       type:          'availability',
       senderType:    'contractor',
@@ -793,7 +883,7 @@ export async function approveWorkerOffer(req, res, next) {
           site:      msg.site._id,
           type:      { $in: ['application', 'worker_offer'] },
           status:    { $in: ['accepted', 'approved'] },
-          tradeName: { $regex: new RegExp(`^${professionality}$`, 'i') },
+          tradeName: exactCaseInsensitive(professionality),
         }).select('_id type status tradePro requestedDate workersOffered').lean();
         console.log(`[approveWorkerOffer] 409 — committed messages counted toward alreadyApproved=${alreadyApproved}:`,
           JSON.stringify(committedMsgs.map(m => ({
@@ -835,7 +925,7 @@ export async function approveWorkerOffer(req, res, next) {
       const updateResult = await Site.updateOne(
         {
           _id: msg.site._id,
-          'tradesNeeded.name': { $regex: new RegExp(`^${professionality}$`, 'i') },
+          'tradesNeeded.name': exactCaseInsensitive(professionality),
         },
         { $set: siteSet }
       );
@@ -865,7 +955,7 @@ export async function approveReschedule(req, res, next) {
 
     // 1. Update site's requiredDate for this trade
     await Site.updateOne(
-      { _id: siteId, 'tradesNeeded.name': { $regex: new RegExp(`^${msg.tradePro.professionality}$`, 'i') } },
+      { _id: siteId, 'tradesNeeded.name': exactCaseInsensitive(msg.tradePro.professionality) },
       { $set: { 'tradesNeeded.$.requiredDate': newDate } }
     );
 
@@ -989,7 +1079,7 @@ export async function approveApplication(req, res, next) {
     await Site.updateOne(
       {
         _id: app.site._id,
-        'tradesNeeded.name': { $regex: new RegExp(`^${app.tradePro.professionality}$`, 'i') },
+        'tradesNeeded.name': exactCaseInsensitive(app.tradePro.professionality),
       },
       { $set: siteUpdate }
     );
@@ -1067,6 +1157,14 @@ export async function approveAvailabilityRequest(req, res, next) {
       .populate('site',     'name address tradesNeeded contractor');
 
     if (!msg) return res.status(404).json({ message: 'Request not found' });
+    // A Quick Search request has no project. This route only handles project
+    // requests — it used to crash here (a server error) instead of saying so.
+    if (!msg.site) {
+      return res.status(409).json({
+        code:    'not_a_project_request',
+        message: 'This request is not linked to a project, so it cannot be approved here. The trade pro answers it, then you confirm their offer.',
+      });
+    }
     if (String(msg.site.contractor) !== String(req.userId))
       return res.status(403).json({ message: 'Not authorized' });
 
@@ -1128,7 +1226,7 @@ export async function approveAvailabilityRequest(req, res, next) {
     await Site.updateOne(
       {
         _id: msg.site._id,
-        'tradesNeeded.name': { $regex: new RegExp(`^${msg.tradePro.professionality}$`, 'i') },
+        'tradesNeeded.name': exactCaseInsensitive(msg.tradePro.professionality),
       },
       { $set: avReqSlotSet }
     );
@@ -1185,24 +1283,16 @@ export async function getSiteDepositSummary(req, res, next) {
     const { siteId } = req.params;
     console.log(`\n[depositSummary] ── siteId=${siteId} contractorId=${req.userId}`);
 
-    // If deposit already initiated for this site, return empty (no need to re-prompt)
-    const alreadyInitiated = await Message.findOne({
-      site:       siteId,
-      contractor: req.userId,
-      stripeDepositIntentId: { $ne: null },
-    }).lean();
-    if (alreadyInitiated) {
-      console.log(`[depositSummary] already initiated — stripeDepositIntentId=${alreadyInitiated.stripeDepositIntentId}`);
-      return res.json({ rows: [], total: 0, siteName: '', alreadyPaid: true });
-    }
-    console.log(`[depositSummary] no prior deposit found — querying approved messages`);
-
-    // Include both direct application approvals AND worker_offer approvals
+    // Only the bookings that still NEED a deposit. A project can get a second
+    // (or third) trade after the first one's deposit was placed — this used to
+    // stop at "a deposit exists on this project", so the popup never asked for
+    // the later trades. Same selection as POST /stripe/create-deposit-intent.
     const messages = await Message.find({
-      site:       siteId,
-      contractor: req.userId,
-      type:       { $in: ['approval', 'worker_offer'] },
-      status:     'approved',
+      site:          siteId,
+      contractor:    req.userId,
+      type:          { $in: BOOKING_TYPES },
+      status:        'approved',
+      depositStatus: { $nin: DEPOSIT_HELD },
     })
       .populate('tradePro', 'fullName professionality hourlyRate')
       .populate('site', 'name tradesNeeded')
@@ -1239,6 +1329,12 @@ export async function getSiteDepositSummary(req, res, next) {
 
     const total = parseFloat(rows.reduce((s, r) => s + (r.min_deposit ?? 0), 0).toFixed(2));
     const siteName = messages[0]?.site?.name || '';
+
+    // Nothing left to pay, but bookings exist → every one of them is covered
+    if (!rows.length) {
+      const anyBooking = await Message.exists({ site: siteId, contractor: req.userId, type: { $in: BOOKING_TYPES }, status: 'approved' });
+      if (anyBooking) return res.json({ rows: [], total: 0, siteName: '', alreadyPaid: true });
+    }
     console.log(`[depositSummary] total=$${total} siteName="${siteName}" → sending response`);
 
     res.json({ rows, total, siteName });
@@ -1364,22 +1460,26 @@ export async function confirmDeposit(req, res, next) {
       return res.status(400).json({ message: `Unexpected PI status: ${pi.status}` });
     }
 
-    // Find the stamped source message — could be worker_offer OR approval type
-    const source = await Message.findOne({
+    // EVERY booking this hold was stamped on — worker_offer OR approval type.
+    // One hold can cover several trade pros on a project. Only the first one
+    // found used to be recorded: it got the whole amount, and the others were
+    // left with "no deposit" (their clock stayed blocked, the contractor was
+    // asked for a second deposit, and their job was charged again at approval).
+    const sources = await Message.find({
       ...(isDirect ? { _id: messageId } : { site: siteId }),
       contractor: req.userId,
       stripeDepositIntentId: paymentIntentId,
       type:       { $in: ['worker_offer', 'approval'] },
-    }).lean();
+    }).sort({ createdAt: 1, _id: 1 }).lean();
 
-    if (!source) {
+    if (!sources.length) {
       console.log(`[confirmDeposit] ❌ no stamped source message found for PI=${paymentIntentId} site=${siteId}`);
       return res.status(404).json({ message: 'Source message not found — deposit intent may not have been stamped' });
     }
-    console.log(`[confirmDeposit] source message _id=${source._id} type=${source.type}`);
+    console.log(`[confirmDeposit] ${sources.length} source message(s): ${sources.map((s) => `${s._id}(${s.type})`).join(', ')}`);
 
-    // Mark the worker_offer as held
-    await Message.findByIdAndUpdate(source._id, { depositStatus: 'held' });
+    // Mark every covered booking as held
+    await Message.updateMany({ _id: { $in: sources.map((s) => s._id) } }, { depositStatus: 'held' });
 
     // Save payment method for future off-session overage charges (no card modal needed)
     if (pi.payment_method) {
@@ -1387,94 +1487,107 @@ export async function confirmDeposit(req, res, next) {
       console.log(`[confirmDeposit] saved PM ${pi.payment_method} on contractor for future off-session charges`);
     }
 
-    // Use Stripe's amount as the authoritative deposit sum (pi.amount is in cents)
-    const stripeAmount = pi.amount / 100;
+    // Stripe's amount is the authoritative total (cents). Each booking gets its
+    // own share of it — see utils/depositLedger.js.
+    const shares = splitDepositCents(pi.amount, sources.map((s) => s.min_deposit));
 
-    // Create the deposit record — upsert keyed on the PaymentIntent so a retry,
-    // refresh or double-click cannot record the same hold twice. A duplicate
-    // would also corrupt the overage maths later, since the remaining-deposit
-    // calculation reads a single `deposited` message per site.
-    const upserted = await Message.findOneAndUpdate(
-      {
-        contractor:            source.contractor,
-        stripeDepositIntentId: paymentIntentId,
-        type:                  'payment',
-        status:                'deposited',
-      },
-      {
-        $setOnInsert: {
-          tradePro:       source.tradePro,
-          site:           source.site,
-          requestedDate:  source.requestedDate,
-          tradeName:      source.tradeName,
-          workersOffered: source.workersOffered,
-          min_deposit:    stripeAmount,
-          depositStatus:  'held',
-          senderType:     'contractor',
+    // One deposit record per booking — upsert keyed on the PaymentIntent + the
+    // booking, so a retry, refresh or double-click cannot record it twice.
+    const created = [];   // [{ source, record }] recorded by THIS call
+    const records = [];
+    for (const [i, source] of sources.entries()) {
+      const upserted = await Message.findOneAndUpdate(
+        {
+          contractor:            source.contractor,
+          stripeDepositIntentId: paymentIntentId,
+          type:                  'payment',
+          status:                'deposited',
+          tradePro:              source.tradePro,
+          requestedDate:         source.requestedDate,
         },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true, includeResultMetadata: true }
-    );
+        {
+          $setOnInsert: {
+            site:             source.site,
+            tradeName:        source.tradeName,
+            workersOffered:   source.workersOffered,
+            min_deposit:      shares[i] / 100,
+            deposit_returned: 0,
+            depositStatus:    'held',
+            senderType:       'contractor',
+          },
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true, includeResultMetadata: true }
+      );
+      records.push(upserted.value);
+      if (!upserted.lastErrorObject?.updatedExisting) created.push({ source, record: upserted.value });
+    }
 
-    const depositMsg = upserted.value;
+    const depositMsg = records[0];
 
     // Already recorded by an earlier call — return the same id and, crucially,
     // do not send the deposit-held emails a second time.
-    if (upserted.lastErrorObject?.updatedExisting) {
+    if (!created.length) {
       console.log(`[confirmDeposit] ↩️ deposit already recorded _id=${depositMsg._id} — skipping duplicate notification`);
       return res.json({ ok: true, messageId: String(depositMsg._id), alreadyProcessed: true });
     }
 
-    console.log(`[confirmDeposit] stripeAmount=$${stripeAmount} stored in deposit message`);
-    console.log(`[confirmDeposit] ✅ deposit message created _id=${depositMsg._id}`);
+    const stripeAmount = pi.amount / 100;
+    console.log(`[confirmDeposit] ✅ hold $${stripeAmount} recorded as ${created.length} deposit record(s): ${created.map((c) => `$${c.record.min_deposit}`).join(' + ')}`);
 
-    // ── Notify both parties that the deposit is held ────────────────────────
+    // ── Notify both sides that the deposit is held ──────────────────────────
     // Wrapped so a mail failure can never fail the deposit itself — the hold is
     // already recorded at Stripe and in the messages collection by this point.
     try {
-      const [contractorDoc, tradeDoc, siteDoc] = await Promise.all([
-        Contractor.findById(source.contractor).select('companyName email').lean(),
-        TradePro.findById(source.tradePro).select('fullName email').lean(),
-        source.site ? Site.findById(source.site).select('name address').lean() : null,
+      const first = created[0].source;
+      const [contractorDoc, tradeDocs, siteDoc] = await Promise.all([
+        Contractor.findById(first.contractor).select('companyName email').lean(),
+        TradePro.find({ _id: { $in: created.map((c) => c.source.tradePro) } }).select('fullName email').lean(),
+        first.site ? Site.findById(first.site).select('name address').lean() : null,
       ]);
-
-      // Direct/quick-search deposits carry no site, so fall back to the trade
-      // name the request was raised under rather than printing an empty row.
-      const siteName    = siteDoc?.name ?? source.tradeName ?? null;
-      const siteAddress = siteDoc?.address ?? null;
-      const displayDate = source.requestedDate
+      const tradeOf = (source) => tradeDocs.find((t) => String(t._id) === String(source.tradePro));
+      const dateOf  = (source) => (source.requestedDate
         ? new Date(source.requestedDate + 'T12:00:00').toLocaleDateString('en-US', {
             weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
           })
-        : null;
+        : null);
 
-      // Delivered independently — these two shared a try block, so a failure on
-      // the contractor's mail cancelled the trade pro's. The trade pro's copy is
-      // their signal that the job is funded and they are clear to start work.
+      // Direct/quick-search deposits carry no site, so fall back to the trade
+      // name the request was raised under rather than printing an empty row.
+      const siteName    = siteDoc?.name ?? first.tradeName ?? null;
+      const siteAddress = siteDoc?.address ?? null;
+
+      // Delivered independently — a failure on the contractor's mail must not
+      // cancel a trade pro's. The trade pro's copy is their signal that the job
+      // is funded and they are clear to start work.
+      const sameDate = created.every((c) => c.source.requestedDate === first.requestedDate);
       await deliverMail({
         to:    contractorDoc?.email,
         stage: 'deposit_held_contractor',
         build: () => contractorDepositHeldEmail({
           contractorName: contractorDoc?.companyName,
-          tradeName:      tradeDoc?.fullName,
+          tradeName:      created.map((c) => tradeOf(c.source)?.fullName).filter(Boolean).join(', ') || undefined,
           siteName,
-          displayDate,
-          amount:         stripeAmount,
+          displayDate:    sameDate ? dateOf(first) : null,
+          amount:         created.reduce((s, c) => s + Math.round(c.record.min_deposit * 100), 0) / 100,
         }),
       });
 
-      await deliverMail({
-        to:    tradeDoc?.email,
-        stage: 'deposit_held_trade',
-        build: () => tradeDepositHeldEmail({
-          tradeName:      tradeDoc?.fullName,
-          contractorName: contractorDoc?.companyName,
-          siteName,
-          siteAddress,
-          displayDate,
-          amount:         stripeAmount,
-        }),
-      });
+      // Each trade pro is told about THEIR part of the hold
+      for (const { source, record } of created) {
+        const tradeDoc = tradeOf(source);
+        await deliverMail({
+          to:    tradeDoc?.email,
+          stage: 'deposit_held_trade',
+          build: () => tradeDepositHeldEmail({
+            tradeName:      tradeDoc?.fullName,
+            contractorName: contractorDoc?.companyName,
+            siteName,
+            siteAddress,
+            displayDate:    dateOf(source),
+            amount:         record.min_deposit,
+          }),
+        });
+      }
     } catch (mailErr) {
       console.error('[confirmDeposit] deposit-held email failed:', mailErr.message);
     }
@@ -1522,8 +1635,11 @@ export async function findTrades(req, res, next) {
       return res.status(404).json({ message: 'Site not found' });
     }
 
-    const { trade, distance = '25', unit = 'mi', maxRate, minRating } = req.query;
+    const { trade, distance, unit = 'mi', maxRate, minRating } = req.query;
     if (!trade) return res.status(400).json({ message: 'trade query param is required' });
+    // Empty distance → 25 (it used to find nobody); not a number → a clear 400
+    const radius = searchRadius(distance, unit);
+    if (radius.error) return res.status(400).json(radius.error);
     const minGrade = minRating ? parseInt(minRating, 10) : 0;
 
     // Pull the requiredDate for this trade from the site
@@ -1545,9 +1661,7 @@ export async function findTrades(req, res, next) {
       });
     }
 
-    const meters = unit === 'km'
-      ? parseFloat(distance) * 1000
-      : parseFloat(distance) * 1609.344;
+    const { meters } = radius;
 
     const radiusKm = (meters / 1000).toFixed(1);
     const radiusMi = (meters / 1609.344).toFixed(1);
@@ -1652,6 +1766,9 @@ export async function findTrades(req, res, next) {
           fullName:        1,
           phone:           1,
           address:         1,
+          city:            1,
+          state:           1,
+          zip:             1,
           professionality: 1,
           employmentType:  1,
           photo:           1,
@@ -1699,19 +1816,36 @@ export async function findTrades(req, res, next) {
 // GET /api/contractor/receipts
 export async function getMyReceipts(req, res, next) {
   try {
-    const { tradeName, siteName, dateFrom, dateTo } = req.query;
+    const { tradeName, siteName, tradeId, siteId, dateFrom, dateTo } = req.query;
+
+    // A receipt that could not be issued when the job was paid from the trade
+    // pro's wallet is tried again before the list is read
+    await retryPendingReceipts({ contractor_id: req.userId });
 
     const filter = { contractor_id: req.userId, receipt_type: 'contractor' };
 
-    if (tradeName) filter.trade_name = { $regex: tradeName.trim(), $options: 'i' };
-    if (siteName)  filter.site_name  = { $regex: siteName.trim(),  $options: 'i' };
+    // The pickers send ids: a receipt keeps the name it was issued with, so
+    // filtering by today's name found nothing after a rename. Free text is
+    // still accepted and matched literally — "A+ Electric" or "Tower (Phase 2)"
+    // used to be read as a pattern (and an unclosed "(" was a server error).
+    const idIn = receiptIdFilter(tradeId), siteIn = receiptIdFilter(siteId);
+    if (idIn)   filter.trade_id = idIn;
+    if (siteIn) filter.site_id  = siteIn;
+    const tradeText = receiptTextFilter(tradeName), siteText = receiptTextFilter(siteName);
+    if (tradeText) filter.trade_name = tradeText;
+    if (siteText)  filter.site_name  = siteText;
     if (dateFrom || dateTo) {
       filter.date = {};
       if (dateFrom) filter.date.$gte = dateFrom;
       if (dateTo)   filter.date.$lte = dateTo;
     }
 
-    const receipts = await Receipt.find(filter).sort({ createdAt: -1 }).lean();
+    // TradeLink's commission (and the pro's share, which would reveal it) is not
+    // part of the contractor's receipt
+    const receipts = await Receipt.find(filter)
+      .select({ fee_sum: 0, payment_sum: 0 })
+      .sort({ createdAt: -1 })
+      .lean();
     res.json({ receipts });
   } catch (err) {
     next(err);
@@ -1878,14 +2012,17 @@ export async function getPaymentApprovals(req, res, next) {
       const effective        = minHours > 0 ? Math.max(actual, minHours) : actual;
       const orderSum         = liveRate ? parseFloat((effective * liveRate * effectiveWorkers).toFixed(2)) : 0;
 
-      // ── Look up the deposit held for this trade pro (deposited payment message) ──
-      const depositMsg = await Message.findOne({
-        tradePro:   m.tradePro?._id ?? m.tradePro,
-        contractor: req.userId,
-        ...(m.site ? { site: m.site?._id ?? m.site } : { site: null }),
-        type:   'payment',
-        status: 'deposited',
-      }).sort({ createdAt: -1 }).select('min_deposit').lean();
+      // ── The deposit that pays for this job: this booking's own share, and
+      //    how much of it is still there (same lookup the approval uses) ──────
+      const found = await findDepositFor({
+        tradeId:      m.tradePro?._id ?? m.tradePro,
+        siteId:       m.site?._id ?? m.site ?? null,
+        contractorId: req.userId,
+        date:         m.requestedDate,
+      });
+      const depositMsg = found?.record ?? null;
+      const usable     = depositMsg && !['expired', 'released'].includes(depositMsg.depositStatus);
+      const account    = usable ? await depositAccount(depositMsg, { shared: found.shared }) : null;
 
       return {
         _id:          m._id,
@@ -1899,6 +2036,8 @@ export async function getPaymentApprovals(req, res, next) {
         workers_no:   effectiveWorkers,  // workers the trade pro submitted in work log
         order_sum:    orderSum,
         min_deposit:  depositMsg?.min_deposit ?? null,
+        // What the deposit can still pay towards THIS job (null = no deposit)
+        deposit_remaining: depositMsg ? (account ? account.remainingCents / 100 : 0) : null,
         status:       'pending',
         createdAt:    m.createdAt,
       };
@@ -1911,404 +2050,600 @@ export async function getPaymentApprovals(req, res, next) {
 }
 
 // PATCH /api/contractor/payment-approvals/:orderId
-// Body: { status: 'approved' | 'rejected' }
+// Body: { status: 'approved' | 'rejected', overagePiId?, expectedSum? }
 // orderId is the _id of the pending payment Message (not a WorkHoursOrder).
 // On approval : create WorkHoursOrder (approved, amounts locked) + payment msg (approved) + delete pending msg.
 // On rejection: create payment msg (rejected, snapshot in text) + delete pending msg.
+//
+// ONE approve/reject runs on a request at a time. The request is claimed
+// (processingAt) before anything else happens; a second click, a second tab or
+// a retry that arrives meanwhile gets 409 `approval_in_progress`. Without this,
+// two requests both passed "is it still pending?" while Stripe was being called
+// and the same work was paid twice.
 export async function updatePaymentApproval(req, res, next) {
+  const { orderId } = req.params;
+  const body        = req.body ?? {};
+  const { status }  = body;
+
+  if (!['approved', 'rejected'].includes(status)) {
+    return res.status(400).json({ message: 'status must be "approved" or "rejected"' });
+  }
+  if (!mongoose.isValidObjectId(orderId)) {
+    return res.status(404).json({ message: 'Pending request not found' });
+  }
+
+  // Native driver calls: taking and releasing the lock must not send a
+  // "messages changed" live update to both users.
+  const requestId   = new mongoose.Types.ObjectId(orderId);
+  const releaseLock = () => Message.collection
+    .updateOne({ _id: requestId }, { $unset: { processingAt: '' } })
+    .catch((err) => console.error('[updatePaymentApproval] could not release the lock:', err.message));
+
+  let locked = false;
   try {
-    const { orderId } = req.params;
-    const { status }  = req.body;
-
-    if (!['approved', 'rejected'].includes(status)) {
-      return res.status(400).json({ message: 'status must be "approved" or "rejected"' });
+    const request = { _id: requestId, contractor: new mongoose.Types.ObjectId(String(req.userId)), type: 'payment', status: 'pending' };
+    const now     = new Date();
+    const claim   = await Message.collection.updateOne(
+      { ...request, $or: [{ processingAt: null }, { processingAt: { $lt: new Date(now.getTime() - APPROVAL_LOCK_MS) } }] },
+      { $set: { processingAt: now } }
+    );
+    if (!claim.modifiedCount) {
+      const waiting = await Message.collection.findOne(request, { projection: { _id: 1 } });
+      if (!waiting) return res.status(404).json({ message: 'Pending request not found' });
+      return res.status(409).json({ code: 'approval_in_progress', message: APPROVAL_IN_PROGRESS_MESSAGE });
     }
+    locked = true;
 
-    // The "order" is actually a pending payment message
-    const pendingMsg = await Message.findOne({ _id: orderId, contractor: req.userId, type: 'payment', status: 'pending' })
-      .populate('tradePro', 'fullName professionality photo hourlyRate email stripeAccountId stripeOnboarded')
-      .populate('site',     'name address tradesNeeded')   // ← tradesNeeded for min hours
-      .lean();
+    const out = await settlePaymentRequest({ orderId, userId: req.userId, status, body });
 
-    if (!pendingMsg) return res.status(404).json({ message: 'Pending request not found' });
+    // Released BEFORE the answer goes out, so the caller's next attempt (e.g.
+    // after paying in the popup) never meets its own lock.
+    await releaseLock();
+    locked = false;
+    res.status(out.http).json(out.body);
+  } catch (err) {
+    if (locked) await releaseLock();
+    next(err);
+  }
+}
 
-    const snap = (() => { try { return JSON.parse(pendingMsg.text || '{}'); } catch { return {}; } })();
-    const liveRate = pendingMsg.tradePro?.hourlyRate ?? snap.hourly_rate ?? null;
-    const actual   = snap.actual_hours ?? 0;
+const chargeIdOf       = (charge) => (typeof charge === 'string' ? charge : charge?.id ?? null);
+const refundedCentsOf  = (pi) => ((pi?.latest_charge && typeof pi.latest_charge === 'object' ? pi.latest_charge.amount_refunded : 0) ?? 0);
+const dollarsOf        = (cents) => Math.round(cents) / 100;
 
-    // ── Enforce minimum hours + site workers from tradesNeeded ───────────────
-    const professionality = pendingMsg.tradePro?.professionality;
-    const siteEntry = professionality
-      ? pendingMsg.site?.tradesNeeded?.find(t => t.name?.toLowerCase() === professionality.toLowerCase())
-      : null;
-    const minHours    = (siteEntry?.budgetType === 'hours' && siteEntry?.totalHours > 0)
-      ? siteEntry.totalHours : 0;
-    // Use snap.workers_no (submitted in work log) — NOT siteEntry.workers_no (remaining slots)
-    const effectiveWorkers = snap.workers_no ?? 1;
-    const effective        = minHours > 0 ? Math.max(actual, minHours) : actual;
-    const lockedSum        = liveRate ? parseFloat((effective * liveRate * effectiveWorkers).toFixed(2)) : 0;
-
-    const tradeId = pendingMsg.tradePro._id ?? pendingMsg.tradePro;
-    const siteId  = pendingMsg.site?._id    ?? pendingMsg.site ?? null;
-
-    // ── OVERAGE CHECK (before order creation) ────────────────────────────────
-    // Compare lockedSum against what REMAINS in the deposit after prior approvals.
-    // The id the contractor's browser says it paid with. NEVER trusted as-is —
-    // it only becomes `overagePiId` after verifyOveragePayment() confirms with
-    // Stripe that it is paid, for this contractor, for this job (see below).
-    const claimedOveragePiId = typeof req.body.overagePiId === 'string' ? req.body.overagePiId.trim() : null;
-    let overagePiId = null;
-    let _depositMsgForCheck = null; // reused below in transfer section
-    let depositExpired = false;     // card hold lapsed — nothing left to capture
-    if (status === 'approved' && lockedSum > 0) {
-      _depositMsgForCheck = await Message.findOne({
-        tradePro:   tradeId,
-        site:       siteId,
-        contractor: req.userId,
-        type:       'payment',
-        status:     'deposited',
-      }).lean();
-
-      // A card hold only lasts ~7 days. If it lapsed before this approval, Stripe
-      // has already cancelled the PaymentIntent and there is nothing to capture:
-      // treat the deposit as empty so the full amount is charged now (saved card,
-      // or the payment popup) and the trade pro is still paid.
-      const depositPiId = _depositMsgForCheck?.stripeDepositIntentId;
-      if (depositPiId) {
-        try {
-          const dpi = await stripe.paymentIntents.retrieve(depositPiId);
-          if (dpi.status === 'canceled') {
-            depositExpired = true;
-            console.log(`[updatePaymentApproval] ⚠️ deposit hold ${depositPiId} expired (canceled by Stripe) — charging the full amount instead`);
-            await Message.updateMany(
-              { stripeDepositIntentId: depositPiId, type: 'payment', status: 'deposited' },
-              { depositStatus: 'expired' }
-            );
-          }
-        } catch (err) {
-          console.error(`[updatePaymentApproval] could not check deposit hold ${depositPiId}: ${err.message}`);
-        }
-      }
-
-      const depositHeld = depositExpired ? 0 : (_depositMsgForCheck?.min_deposit ?? 0);
-
-      // Sum all prior approved orders that drew from this deposit PI
-      const priorOrders = await WorkHoursOrder.find({
-        site_id:               siteId,
-        contractor_id:         req.userId,
-        stripePaymentIntentId: _depositMsgForCheck?.stripeDepositIntentId ?? '__none__',
-        status:                'approved',
-      }).lean();
-      const transferredSoFar = priorOrders.reduce((s, o) => s + (o.order_sum || 0), 0);
-      const remainingDeposit = Math.max(0, parseFloat((depositHeld - transferredSoFar).toFixed(2)));
-      const overageAmt       = parseFloat((Math.max(0, lockedSum - remainingDeposit)).toFixed(2));
-
-      console.log(`[updatePaymentApproval] deposit=$${depositHeld} transferredSoFar=$${transferredSoFar} remaining=$${remainingDeposit} lockedSum=$${lockedSum} overage=$${overageAmt}`);
-
-      // Every payment created for this approval is tied to THIS payment request,
-      // so it cannot be presented later for a different job.
-      const overageMetadata = { siteId: String(siteId), contractorId: String(req.userId), paymentRequestId: String(orderId) };
-
-      // The contractor's browser says the extra amount was paid in the popup —
-      // confirm that with Stripe before anything is approved. An unpaid,
-      // foreign, reused or made-up id stops here: no order, no approval.
-      if (overageAmt > 0 && claimedOveragePiId) {
-        const check = await verifyOveragePayment({
-          piId:             claimedOveragePiId,
-          contractorId:     req.userId,
-          siteId,
-          paymentRequestId: orderId,
-          amountCents:      Math.round(overageAmt * 100),
-        });
-        if (!check.ok) {
-          return res.status(402).json({ code: 'payment_not_verified', message: OVERAGE_NOT_VERIFIED_MESSAGE });
-        }
-        overagePiId = claimedOveragePiId;
-      }
-
-      if (overageAmt > 0 && !overagePiId) {
-        // Try to charge off-session using the contractor's saved payment method (no modal)
-        const contractor = await Contractor.findById(req.userId).select('stripeCustomerId stripeDefaultPaymentMethod').lean();
-        if (contractor?.stripeDefaultPaymentMethod && contractor?.stripeCustomerId) {
-          try {
-            const offSessionPi = await stripe.paymentIntents.create({
-              amount:           Math.round(overageAmt * 100),
-              currency:         'usd',
-              customer:         contractor.stripeCustomerId,
-              payment_method:   contractor.stripeDefaultPaymentMethod,
-              confirm:          true,
-              off_session:      true,
-              description:      `TradeLink — Work overage for ${pendingMsg.tradePro.professionality}`,
-              metadata:         overageMetadata,
-            });
-            // Only a completed charge counts. Anything else (still processing,
-            // needs the cardholder) is handled like a failed attempt: cancel it
-            // if possible and fall back to the popup.
-            if (offSessionPi.status !== 'succeeded') {
-              await stripe.paymentIntents.cancel(offSessionPi.id).catch(() => {});
-              throw new Error(`off-session payment not completed (status: ${offSessionPi.status})`);
-            }
-            overagePiId = offSessionPi.id;
-            console.log(`[updatePaymentApproval] ✅ off-session overage charge $${overageAmt} — PI ${overagePiId} status=${offSessionPi.status}`);
-          } catch (offErr) {
-            // Off-session failed (3DS required, expired card, etc.) — fall back to modal
-            console.warn(`[updatePaymentApproval] off-session overage failed: ${offErr.message} — returning 402 for modal`);
-            const pi = await stripe.paymentIntents.create({
-              amount:                    Math.round(overageAmt * 100),
-              currency:                  'usd',
-              customer:                  contractor.stripeCustomerId,
-              automatic_payment_methods: { enabled: true },
-              description:               `TradeLink — Work overage for ${pendingMsg.tradePro.professionality}`,
-              metadata:                  overageMetadata,
-            });
-            return res.status(402).json({ needsOverage: true, overageAmount: overageAmt, clientSecret: pi.client_secret, piId: pi.id, reason: depositExpired ? 'deposit_expired' : 'overage' });
-          }
-        } else {
-          // No saved PM — show modal
-          const pi = await stripe.paymentIntents.create({
-            amount:                    Math.round(overageAmt * 100),
-            currency:                  'usd',
-            automatic_payment_methods: { enabled: true },
-            description:               `TradeLink — Work overage for ${pendingMsg.tradePro.professionality}`,
-            metadata:                  overageMetadata,
-          });
-          return res.status(402).json({ needsOverage: true, overageAmount: overageAmt, clientSecret: pi.client_secret, piId: pi.id, reason: depositExpired ? 'deposit_expired' : 'overage' });
-        }
-      }
+// A database write that must not be lost: tried a few times before giving up.
+async function withRetry(fn, attempts = 3) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try { return await fn(); } catch (err) {
+      lastErr = err;
+      await new Promise((resolve) => setTimeout(resolve, 100 * (i + 1)));
     }
+  }
+  throw lastErr;
+}
 
-    // ── REJECTION ────────────────────────────────────────────────────────────
-    if (status === 'rejected') {
-      await Promise.all([
-        Message.create({
-          tradePro:      tradeId,
-          site:          siteId,
-          contractor:    req.userId,
-          requestedDate: pendingMsg.requestedDate,
-          text:       JSON.stringify({ actual_hours: effective, hourly_rate: liveRate, workers_no: effectiveWorkers, order_sum: lockedSum }),
-          status:     'rejected',
-          type:       'payment',
-          senderType: 'contractor',
-        }),
-        Message.findByIdAndDelete(orderId),
-      ]);
-      return res.json({ deleted: true, _id: orderId });
-    }
+/**
+ * Approves or rejects one hours request. Runs under the request's lock (see
+ * updatePaymentApproval). Returns { http, body }; every early return leaves the
+ * request pending, so the contractor can simply try again.
+ *
+ * Order of the money steps on approval — nothing is approved until the
+ * contractor's side is secured:
+ *   1. the extra payment above the deposit (verified / charged / asked for)
+ *   2. the deposit capture
+ *   3. the work order (created once per request, with its amounts)
+ *   4. the transfers to the trade pro
+ *   5. the unused part of the deposit goes back to the contractor
+ */
+async function settlePaymentRequest({ orderId, userId, status, body }) {
+  const reply = (http, payload) => ({ http, body: payload });
 
-    // ── APPROVAL ─────────────────────────────────────────────────────────────
-    // Create the WorkHoursOrder now (first and only time it enters the collection).
-    const [newOrder] = await Promise.all([
-      WorkHoursOrder.create({
-        contractor_id: req.userId,
-        trade_id:      tradeId,
-        site_id:       siteId,
-        date:          pendingMsg.requestedDate,
-        actual_hours:  effective,     // min-enforced hours
-        hourly_rate:   liveRate,
-        workers_no:    effectiveWorkers,  // workers submitted in work log
-        order_sum:     lockedSum,
-        status:        'approved',
-      }),
+  // The "order" is actually a pending payment message
+  const pendingMsg = await Message.findOne({ _id: orderId, contractor: userId, type: 'payment', status: 'pending' })
+    .populate('tradePro', 'fullName professionality photo hourlyRate email stripeAccountId stripeOnboarded')
+    .populate('site',     'name address tradesNeeded')   // ← tradesNeeded for min hours
+    .lean();
+
+  if (!pendingMsg) return reply(404, { message: 'Pending request not found' });
+
+  const populatedOrder = (id) => WorkHoursOrder.findById(id)
+    .populate('trade_id', 'fullName professionality photo hourlyRate')
+    .populate('site_id',  'name address')
+    .lean();
+
+  // An earlier attempt already created the work order for this request and
+  // stopped before removing the request. One request = one order, always.
+  const earlier = await WorkHoursOrder.findOne({ paymentRequestId: orderId }).select('_id').lean();
+  if (earlier) {
+    console.warn(`[updatePaymentApproval] request ${orderId} already has order ${earlier._id} — removing the leftover request, nothing paid again`);
+    await Message.findByIdAndDelete(orderId);
+    return reply(200, { deleted: true, _id: orderId, order: await populatedOrder(earlier._id) });
+  }
+
+  const snap = (() => { try { return JSON.parse(pendingMsg.text || '{}'); } catch { return {}; } })();
+  const liveRate = pendingMsg.tradePro?.hourlyRate ?? snap.hourly_rate ?? null;
+  const actual   = snap.actual_hours ?? 0;
+
+  // ── Enforce minimum hours + site workers from tradesNeeded ───────────────
+  const professionality = pendingMsg.tradePro?.professionality;
+  const siteEntry = professionality
+    ? pendingMsg.site?.tradesNeeded?.find(t => t.name?.toLowerCase() === professionality.toLowerCase())
+    : null;
+  const minHours    = (siteEntry?.budgetType === 'hours' && siteEntry?.totalHours > 0)
+    ? siteEntry.totalHours : 0;
+  // Use snap.workers_no (submitted in work log) — NOT siteEntry.workers_no (remaining slots)
+  const effectiveWorkers = snap.workers_no ?? 1;
+  const effective        = minHours > 0 ? Math.max(actual, minHours) : actual;
+  const lockedSum        = liveRate ? parseFloat((effective * liveRate * effectiveWorkers).toFixed(2)) : 0;
+  const lockedCents      = toCents(lockedSum);
+
+  const tradeId = pendingMsg.tradePro._id ?? pendingMsg.tradePro;
+  const siteId  = pendingMsg.site?._id    ?? pendingMsg.site ?? null;
+
+  // The payment remembered from an earlier attempt, and the id the contractor's
+  // browser says it paid with. Neither is trusted as-is: one only becomes
+  // `overagePiId` after verifyOveragePayment() confirms with Stripe that it is
+  // paid, for this contractor, for this request.
+  const storedOveragePiId  = pendingMsg.overageIntentId || null;
+  const claimedOveragePiId = typeof body.overagePiId === 'string' && body.overagePiId.trim() ? body.overagePiId.trim() : null;
+  const thisRequest        = { contractorId: userId, paymentRequestId: orderId };
+  const rememberOveragePayment = (piId) => Message.collection
+    .updateOne({ _id: pendingMsg._id }, { $set: { overageIntentId: piId } });
+
+  // ── REJECTION ────────────────────────────────────────────────────────────
+  if (status === 'rejected') {
+    // A payment the contractor already made for this request (paid in the
+    // popup, then the approval did not finish) goes back to them.
+    if (storedOveragePiId) await releaseOveragePayment({ piId: storedOveragePiId, ...thisRequest, why: 'request_rejected' });
+    await Promise.all([
       Message.create({
         tradePro:      tradeId,
         site:          siteId,
-        contractor:    req.userId,
+        contractor:    userId,
         requestedDate: pendingMsg.requestedDate,
-        order_sum:     lockedSum,
-        status:        'approved',
-        type:          'payment',
-        senderType:    'contractor',
+        text:       JSON.stringify({ actual_hours: effective, hourly_rate: liveRate, workers_no: effectiveWorkers, order_sum: lockedSum }),
+        status:     'rejected',
+        type:       'payment',
+        senderType: 'contractor',
       }),
       Message.findByIdAndDelete(orderId),
     ]);
+    return reply(200, { deleted: true, _id: orderId });
+  }
 
-    // ── Stripe: capture deposit hold → transfer to trade pro ─────────────────
-    const stripeAccountId = pendingMsg.tradePro?.stripeAccountId ?? null;
-    let capturedPiId = null;
-    let transferId   = null;
-    // Cents that Stripe actually accepted as transfers to the trade pro. The
-    // order is 'paid' only when this covers the whole payout — a job can be paid
-    // in two parts (deposit + extra payment) and one part can fail.
-    let transferredCents = 0;
-    let fullyPaid        = false;
-    let owedAmount       = 0;
-    // Set when the payout could not be sent — drives the trade pro's
-    // "check your bank account" prompt and suppresses receipt issuance.
-    let payoutBlocked = null;
-    // Non-fatal Stripe problems are collected and returned to the caller rather
-    // than only reaching the server log — approval still succeeds, but the
-    // contractor needs to know the payout didn't actually reach the trade pro.
-    const stripeWarnings = [];
+  // ── The amount the contractor confirmed must be the amount approved ───────
+  // The total follows the trade pro's CURRENT rate (and the project's minimum
+  // hours), so it can change after the page was loaded. The page sends the
+  // total it showed; if it is no longer right, nothing is approved and the
+  // contractor is shown the new total instead of being charged it silently.
+  if (body.expectedSum != null && body.expectedSum !== '') {
+    const expected = Number(body.expectedSum);
+    if (Number.isFinite(expected) && toCents(expected) !== lockedCents) {
+      return reply(409, { code: 'amount_changed', message: AMOUNT_CHANGED_MESSAGE, order_sum: lockedSum, hourly_rate: liveRate });
+    }
+  }
 
-    if (lockedSum > 0) {
-      const amountCents = Math.round(lockedSum * 100);
-
-      // Reuse the deposit message already fetched in the overage check (avoid double query)
-      const depositMsg = _depositMsgForCheck ?? await Message.findOne({
-        tradePro:   tradeId,
-        site:       siteId,
-        contractor: req.userId,
-        type:       'payment',
-        status:     'deposited',
-      }).lean();
-
-      console.log(`[updatePaymentApproval] lockedSum=$${lockedSum} amountCents=${amountCents} depositPI=${depositMsg?.stripeDepositIntentId ?? 'none'}`);
-
-      let sourceChargeId = null; // charge to use as source_transaction for transfer
-
-      if (depositMsg?.stripeDepositIntentId && !depositExpired) {
-        try {
-          const pi = await stripe.paymentIntents.retrieve(depositMsg.stripeDepositIntentId);
-          console.log(`[updatePaymentApproval] deposit PI ${pi.id} status=${pi.status} authorizedCents=${pi.amount}`);
-
-          if (pi.status === 'requires_capture') {
-            // Capture the full authorized amount so all future approvals on this site
-            // can draw from the same charge via source_transaction without hitting
-            // the "source already fully transferred" error on the 2nd+ trade pro.
-            const captureAmt = pi.amount;
-            const captured = await stripe.paymentIntents.capture(pi.id, { amount_to_capture: captureAmt });
-            capturedPiId    = captured.id;
-            sourceChargeId  = captured.latest_charge ?? null;
-            console.log(`[updatePaymentApproval] ✅ captured full $${captureAmt / 100} from PI ${capturedPiId} — chargeId=${sourceChargeId} status=${captured.status}`);
-          } else if (pi.status === 'succeeded') {
-            capturedPiId   = pi.id;
-            sourceChargeId = pi.latest_charge ?? null;
-            console.log(`[updatePaymentApproval] PI already captured — chargeId=${sourceChargeId}, using as source_transaction`);
-          }
-
-          // The deposit is now CHARGED, not merely held — record that on the
-          // deposit record. It used to say 'held' forever, which made a finished,
-          // paid project look like it still had a releasable hold. Own try: a
-          // failed status write must not be reported as a Stripe capture problem.
-          if (capturedPiId) {
-            try {
-              await Message.updateMany(
-                { stripeDepositIntentId: capturedPiId, type: 'payment', status: 'deposited', depositStatus: 'held' },
-                { depositStatus: 'captured' }
-              );
-            } catch (statusErr) {
-              console.error('[updatePaymentApproval] could not mark deposit captured:', statusErr.message);
-            }
-          } else {
-            console.log(`[updatePaymentApproval] ⚠️ PI status=${pi.status} — cannot capture`);
-          }
-        } catch (err) {
-          logStripeError('[updatePaymentApproval] deposit capture', err);
-          stripeWarnings.push({ stage: 'capture', message: CAPTURE_FAILED_FOR_CONTRACTOR });
-        }
+  // ── The deposit for this job ─────────────────────────────────────────────
+  // dep = { record, pi, account } when a hold (or its charge) is there to draw on
+  let dep = null;
+  let depositExpired = false;     // card hold lapsed — nothing left to capture
+  if (lockedCents > 0) {
+    const found = await findDepositFor({ tradeId, siteId, contractorId: userId, date: pendingMsg.requestedDate });
+    const depositPiId = found?.record?.stripeDepositIntentId;
+    if (depositPiId) {
+      let pi;
+      try {
+        pi = await stripe.paymentIntents.retrieve(depositPiId, { expand: ['latest_charge'] });
+      } catch (err) {
+        // Without Stripe's answer we would have to guess whether the deposit
+        // can pay for this job. Nothing is approved on a guess.
+        logStripeError('[updatePaymentApproval] deposit check', err);
+        return reply(502, { code: 'deposit_check_failed', message: DEPOSIT_CHECK_FAILED_MESSAGE });
       }
 
-      // ── Split transfer: deposit portion + overage portion ────────────────────
-      // depositTransfer = what we can draw from the deposit charge (remaining, not full deposit)
-      const depositHeldAmt   = depositExpired ? 0 : (depositMsg?.min_deposit ?? 0);
-      const priorApproved    = await WorkHoursOrder.find({
-        site_id:               siteId,
-        contractor_id:         req.userId,
-        stripePaymentIntentId: depositMsg?.stripeDepositIntentId ?? '__none__',
-        status:                'approved',
-        _id:                   { $ne: newOrder._id }, // exclude the just-created order
-      }).lean();
-      const alreadyTransferred = priorApproved.reduce((s, o) => s + (o.order_sum || 0), 0);
-      const feeDollars         = parseFloat((lockedSum * PLATFORM_FEE_PERCENT / 100).toFixed(2));
-      const payoutAmount       = parseFloat((lockedSum - feeDollars).toFixed(2));
-      const remaining          = Math.max(0, depositHeldAmt - alreadyTransferred);
-      const depositTransfer    = Math.min(payoutAmount, remaining);
-      const overageTransfer    = parseFloat((payoutAmount - depositTransfer).toFixed(2));
+      if (pi.status === 'canceled') {
+        // A card hold only lasts ~7 days. If it lapsed before this approval,
+        // Stripe has already cancelled it and there is nothing to capture:
+        // the full amount is charged now (saved card, or the payment popup)
+        // and the trade pro is still paid.
+        depositExpired = true;
+        console.log(`[updatePaymentApproval] ⚠️ deposit hold ${depositPiId} expired (canceled by Stripe) — charging the full amount instead`);
+        await Message.updateMany(
+          { stripeDepositIntentId: depositPiId, type: 'payment', status: 'deposited' },
+          { depositStatus: 'expired' }
+        );
+      } else if (pi.status === 'requires_capture' || pi.status === 'succeeded') {
+        dep = { record: found.record, pi, account: await depositAccount(found.record, { shared: found.shared }) };
+      } else {
+        // Never authorised (or still processing): there is no money behind this record
+        console.warn(`[updatePaymentApproval] deposit ${depositPiId} has status=${pi.status} — not usable, charging the full amount`);
+      }
+    }
+  }
 
-      // ── Verify the trade pro's wallet can receive the money ──────────────────
-      // Earnings collect in the pro's Stripe wallet account (no bank needed —
-      // they add one when they press "Payout"). Only an active transfers
-      // capability is required; otherwise the amount stays owed and is
-      // delivered from the Wallet page later (POST /trade/wallet/payout).
-      const readiness = await verifyCanReceiveTransfers(stripeAccountId);
-      if (!readiness.ready) {
-        payoutBlocked = readiness;
-        console.log(`[updatePaymentApproval] ⚠️ payout blocked (${readiness.code}) — ${readiness.message}`);
-        stripeWarnings.push({
-          stage:   'payout_blocked',
-          code:    readiness.code,
-          message: `${pendingMsg.tradePro?.fullName ?? 'The trade professional'} could not be paid — ${readiness.message} They have been emailed. The work is approved and the amount is still owed.`,
+  // What can really be taken from the deposit: this booking's share, and never
+  // more than Stripe still has on that hold / charge.
+  let availableCents = 0;
+  if (dep) {
+    const { pi, account } = dep;
+    const total = pi.status === 'requires_capture' ? (pi.amount_capturable ?? pi.amount) : (pi.amount_received ?? pi.amount);
+    const stripeLeft = total == null ? Infinity
+      : pi.status === 'requires_capture' ? total
+      : Math.max(0, total - refundedCentsOf(pi) - account.piUsedCents);
+    availableCents = Math.min(account.remainingCents, stripeLeft);
+  }
+  const drawCents  = Math.min(lockedCents, availableCents);   // paid from the deposit
+  let overageCents = lockedCents - drawCents;                 // to be paid on top of it
+
+  // An extra amount under $0.50 cannot be charged — Stripe refuses it, and the
+  // request could never be approved (only rejected). TradeLink does not bill
+  // it: the contractor pays what the deposit covers, and the difference comes
+  // out of TradeLink's fee, not out of the trade pro's pay.
+  let waivedCents = 0;
+  if (overageCents > 0 && overageCents < STRIPE_MIN_CHARGE_CENTS) {
+    waivedCents  = overageCents;
+    overageCents = 0;
+    console.log(`[updatePaymentApproval] extra amount $${dollarsOf(waivedCents)} is under the card minimum — not billed`);
+  }
+  const billedCents = lockedCents - waivedCents;              // what the contractor pays for this job
+  const billedSum   = dollarsOf(billedCents);
+
+  console.log(`[updatePaymentApproval] lockedSum=$${lockedSum} deposit: mode=${dep?.account.mode ?? 'none'} share=$${dollarsOf(dep?.account.shareCents ?? 0)} remaining=$${dollarsOf(dep?.account.remainingCents ?? 0)} draw=$${dollarsOf(drawCents)} overage=$${dollarsOf(overageCents)}`);
+
+  // ── The extra payment (or the full amount when there is no usable deposit) ─
+  let overagePiId = null;
+  const overageAmt    = dollarsOf(overageCents);
+  const overageReason = depositExpired ? 'deposit_expired' : 'overage';
+  // Every payment created for this approval is tied to THIS payment request,
+  // so it cannot be presented later for a different job.
+  const overageMetadata = { siteId: String(siteId), contractorId: String(userId), paymentRequestId: String(orderId) };
+
+  if (overageCents > 0) {
+    // A payment that is already there: the one the browser reports, or the one
+    // remembered from an earlier attempt. Confirmed with Stripe before anything
+    // is approved — an unpaid, foreign, reused or made-up id is never accepted.
+    for (const piId of new Set([claimedOveragePiId, storedOveragePiId].filter(Boolean))) {
+      const check = await verifyOveragePayment({ piId, contractorId: userId, siteId, paymentRequestId: orderId, amountCents: overageCents });
+      if (check.ok) { overagePiId = piId; break; }
+    }
+    // Kept on the request, so a later attempt finds it even if the browser no
+    // longer sends it.
+    if (overagePiId && overagePiId !== storedOveragePiId) {
+      await rememberOveragePayment(overagePiId)
+        .catch((err) => console.error(`[updatePaymentApproval] could not remember payment ${overagePiId}: ${err.message}`));
+    }
+    if (!overagePiId && claimedOveragePiId) {
+      return reply(402, { code: 'payment_not_verified', message: OVERAGE_NOT_VERIFIED_MESSAGE });
+    }
+
+    // The remembered payment was not usable as it is: show the same unpaid
+    // payment again, wait for it, or give it back and start a new one. A new
+    // charge is never made while an earlier one for this request is still live.
+    if (!overagePiId && storedOveragePiId) {
+      const stored = await inspectStoredOveragePayment({ piId: storedOveragePiId, ...thisRequest, amountCents: overageCents });
+      if (stored.action === 'wait') {
+        return reply(409, { code: 'payment_processing', message: PAYMENT_PROCESSING_MESSAGE });
+      }
+      if (stored.action === 'reuse') {
+        return reply(402, { needsOverage: true, overageAmount: overageAmt, clientSecret: stored.clientSecret, piId: stored.piId, reason: overageReason });
+      }
+      await rememberOveragePayment(null);
+    }
+
+    if (!overagePiId) {
+      // Try to charge off-session using the contractor's saved payment method (no modal)
+      const contractor = await Contractor.findById(userId).select('stripeCustomerId stripeDefaultPaymentMethod').lean();
+      const description = `TradeLink — Work overage for ${pendingMsg.tradePro.professionality}`;
+      const askInPopup = async (customer) => {
+        const pi = await stripe.paymentIntents.create({
+          amount:                    overageCents,
+          currency:                  'usd',
+          ...(customer ? { customer } : {}),
+          automatic_payment_methods: { enabled: true },
+          description,
+          metadata:                  overageMetadata,
         });
-      }
+        await rememberOveragePayment(pi.id);
+        return reply(402, { needsOverage: true, overageAmount: overageAmt, clientSecret: pi.client_secret, piId: pi.id, reason: overageReason });
+      };
 
-      if (readiness.ready && depositTransfer > 0 && sourceChargeId) {
+      if (contractor?.stripeDefaultPaymentMethod && contractor?.stripeCustomerId) {
+        let charged = null;
         try {
-          const transfer = await stripe.transfers.create({
-            amount:             Math.round(depositTransfer * 100),
+          const offSessionPi = await stripe.paymentIntents.create({
+            amount:           overageCents,
+            currency:         'usd',
+            customer:         contractor.stripeCustomerId,
+            payment_method:   contractor.stripeDefaultPaymentMethod,
+            confirm:          true,
+            off_session:      true,
+            description,
+            metadata:         overageMetadata,
+          });
+          // Only a completed charge counts. Anything else (still processing,
+          // needs the cardholder) is handled like a failed attempt: cancel it
+          // if possible and fall back to the popup.
+          if (offSessionPi.status !== 'succeeded') {
+            await stripe.paymentIntents.cancel(offSessionPi.id).catch(() => {});
+            throw new Error(`off-session payment not completed (status: ${offSessionPi.status})`);
+          }
+          charged = offSessionPi;
+        } catch (offErr) {
+          // Off-session failed (3DS required, expired card, etc.) — fall back to modal
+          console.warn(`[updatePaymentApproval] off-session overage failed: ${offErr.message} — returning 402 for modal`);
+          return askInPopup(contractor.stripeCustomerId);
+        }
+        overagePiId = charged.id;
+        // Remembered at once: if anything below stops this attempt, the next
+        // one uses this charge instead of making another. (Outside the try
+        // above on purpose — a failure here must never lead to a second charge.)
+        await rememberOveragePayment(overagePiId)
+          .catch((err) => console.error(`[updatePaymentApproval] could not remember payment ${overagePiId}: ${err.message}`));
+        console.log(`[updatePaymentApproval] ✅ off-session overage charge $${overageAmt} — PI ${overagePiId} status=${charged.status}`);
+      } else {
+        // No saved PM — show modal
+        return askInPopup(null);
+      }
+    }
+  } else {
+    // Nothing extra is due (any more). A payment made for this request in an
+    // earlier attempt is not needed — it goes back to the contractor.
+    for (const piId of new Set([storedOveragePiId, claimedOveragePiId].filter(Boolean))) {
+      await releaseOveragePayment({ piId, ...thisRequest, why: 'no_longer_needed' });
+    }
+    if (storedOveragePiId) await rememberOveragePayment(null);
+  }
+
+  // ── Stripe: capture the deposit hold ─────────────────────────────────────
+  // BEFORE the work order exists. The order used to be created (and the request
+  // deleted) first: when the capture then failed, the approval still said
+  // "success", nothing ever retried the capture, the trade pro was never paid,
+  // and the contractor could neither approve again nor delete the project.
+  // Now a failed capture approves nothing and the contractor can try again; an
+  // extra payment already made above is remembered and reused.
+  let capturedPiId   = null;
+  let sourceChargeId = null;      // charge to use as source_transaction for the transfer
+  let releasedCents  = 0;         // unused part of this booking's share, back to the contractor
+  let releasedOnCard = 0;         // …and what Stripe really let go of on the card
+  // The unused part of a deposit goes back when the job it was placed for is
+  // approved: the deposit record is this booking's own share AND is for this
+  // job's date. A deposit found for another date (or with no date — older
+  // data) may still have to pay for other work, so it is left as it is.
+  const closesBooking = !!dep && dep.account.mode === 'ledger'
+    && !!dep.record.requestedDate && dep.record.requestedDate === pendingMsg.requestedDate;
+  if (dep && drawCents > 0) {
+    const { pi, record, account } = dep;
+    if (pi.status === 'requires_capture') {
+      const capturable = pi.amount_capturable ?? pi.amount ?? null;
+      let captureCents = capturable;          // older shared record: the whole hold, as before
+      if (account.mode === 'ledger') {
+        // This booking's part, plus the full share of every OTHER booking the
+        // hold covers (a hold can only be captured once — their money must
+        // stay). What this booking does not need is simply not captured:
+        // Stripe releases it to the contractor's card.
+        // (A deposit that is not for this very job date keeps its whole share
+        // — see closesBooking.)
+        const others = await siblingsRemainingCents(record);
+        const keep   = (closesBooking ? drawCents : account.remainingCents) + others;
+        captureCents  = capturable == null ? keep : Math.min(capturable, keep);
+        releasedCents = closesBooking ? account.remainingCents - drawCents : 0;
+        releasedOnCard = capturable == null ? releasedCents : Math.min(releasedCents, Math.max(0, capturable - captureCents));
+        // Recorded BEFORE the capture: once Stripe has released the unused
+        // part, the books must never still offer it to a later approval.
+        if (releasedCents > 0) await setDepositReturned(record._id, account.returnedCents + releasedCents);
+      }
+      let captured;
+      try {
+        captured = await stripe.paymentIntents.capture(pi.id, captureCents == null ? {} : { amount_to_capture: captureCents });
+      } catch (err) {
+        logStripeError('[updatePaymentApproval] deposit capture', err);
+        return reply(502, { code: 'deposit_capture_failed', message: CAPTURE_FAILED_MESSAGE });
+      }
+      capturedPiId   = captured.id ?? pi.id;
+      sourceChargeId = chargeIdOf(captured.latest_charge);
+      console.log(`[updatePaymentApproval] ✅ captured $${dollarsOf(captureCents)} of PI ${capturedPiId} — chargeId=${sourceChargeId} released=$${dollarsOf(releasedCents)}`);
+
+      // The deposit is now CHARGED, not merely held — record that on the
+      // deposit records. Own try: a failed status write must not be reported
+      // as a Stripe capture problem.
+      try {
+        await Message.updateMany(
+          { stripeDepositIntentId: capturedPiId, type: 'payment', status: 'deposited', depositStatus: 'held' },
+          { depositStatus: 'captured' }
+        );
+      } catch (statusErr) {
+        console.error('[updatePaymentApproval] could not mark deposit captured:', statusErr.message);
+      }
+    } else {
+      // Already charged by an earlier approval on the same hold
+      capturedPiId   = pi.id;
+      sourceChargeId = chargeIdOf(pi.latest_charge);
+      console.log(`[updatePaymentApproval] PI already captured — chargeId=${sourceChargeId}, using as source_transaction`);
+    }
+  }
+
+  // ── Amounts ──────────────────────────────────────────────────────────────
+  // Fee and payout follow the full job amount. When a tiny extra amount was
+  // not billed, the trade pro still gets their full payout and the fee absorbs
+  // the difference (the payout can never exceed what the contractor paid).
+  const feeFull      = parseFloat((lockedSum * PLATFORM_FEE_PERCENT / 100).toFixed(2));
+  const payoutCents  = Math.min(toCents(lockedSum - feeFull), billedCents);
+  const payoutAmount = dollarsOf(payoutCents);
+  const feeDollars   = dollarsOf(billedCents - payoutCents);
+  const depositTransferCents = Math.min(payoutCents, drawCents);
+  const overageTransferCents = payoutCents - depositTransferCents;
+
+  // ── APPROVAL ─────────────────────────────────────────────────────────────
+  // Create the WorkHoursOrder now (first and only time it enters the
+  // collection) — with every amount and payment id already on it. They used to
+  // be added by a second write after the transfers: when that write failed, an
+  // order that HAD been paid stayed "unpaid" with no amounts, for good. With
+  // the amounts on record from the start, the wallet's check against Stripe's
+  // own transfer list (settleOwedTransfers) can always put such an order right.
+  const newOrder = await WorkHoursOrder.create({
+    contractor_id: userId,
+    trade_id:      tradeId,
+    site_id:       siteId,
+    date:          pendingMsg.requestedDate,
+    actual_hours:  effective,     // min-enforced hours
+    hourly_rate:   liveRate,
+    workers_no:    effectiveWorkers,  // workers submitted in work log
+    order_sum:     lockedSum,
+    status:        'approved',
+    paymentRequestId: pendingMsg._id,
+    waived_sum:       dollarsOf(waivedCents),
+    ...(billedCents > 0 ? {
+      stripePaymentIntentId:        capturedPiId,
+      stripeOveragePaymentIntentId: overagePiId,
+      deposit_sum:                  dollarsOf(drawCents),
+      depositMessageId:             dep && drawCents > 0 ? dep.record._id : null,
+      payment_sum:                  payoutAmount,
+      fee_sum:                      feeDollars,
+      transferred_sum:              0,
+      paymentStatus:                'pending',
+      // The transfers below are being sent — the wallet must not send them too
+      settlingAt:                   new Date(),
+    } : waivedCents > 0 ? {
+      // The whole job is under the card minimum: nothing is billed and nothing
+      // is owed — the order is closed, not left "unpaid" for ever.
+      payment_sum: 0, fee_sum: 0, transferred_sum: 0, paymentStatus: 'paid',
+    } : {}),
+  });
+  // order_sum is recalculated from hours × rate when the order is created; when
+  // part of it was not billed it is set to what the contractor really pays.
+  if (waivedCents > 0) await WorkHoursOrder.findByIdAndUpdate(newOrder._id, { order_sum: billedSum });
+
+  await Promise.all([
+    Message.create({
+      tradePro:      tradeId,
+      site:          siteId,
+      contractor:    userId,
+      requestedDate: pendingMsg.requestedDate,
+      order_sum:     billedSum,
+      status:        'approved',
+      type:          'payment',
+      senderType:    'contractor',
+    }),
+    Message.findByIdAndDelete(orderId),
+  ]);
+
+  // ── Stripe: transfer to the trade pro ────────────────────────────────────
+  const stripeAccountId = pendingMsg.tradePro?.stripeAccountId ?? null;
+  let transferId   = null;
+  // Cents that Stripe actually accepted as transfers to the trade pro. The
+  // order is 'paid' only when this covers the whole payout — a job can be paid
+  // in two parts (deposit + extra payment) and one part can fail.
+  let transferredCents = 0;
+  let fullyPaid        = false;
+  let owedAmount       = 0;
+  // Set when the payout could not be sent — drives the trade pro's
+  // "check your bank account" prompt and suppresses receipt issuance.
+  let payoutBlocked = null;
+  // Non-fatal Stripe problems are collected and returned to the caller rather
+  // than only reaching the server log — approval still succeeded, but the
+  // contractor needs to know the payout didn't actually reach the trade pro.
+  const stripeWarnings = [];
+  let returnedToContractorCents = releasedOnCard;
+
+  if (billedCents > 0) {
+    // ── Verify the trade pro's wallet can receive the money ──────────────────
+    // Earnings collect in the pro's Stripe wallet account (no bank needed —
+    // they add one when they press "Payout"). Only an active transfers
+    // capability is required; otherwise the amount stays owed and is
+    // delivered from the Wallet page later (POST /trade/wallet/payout).
+    const readiness = await verifyCanReceiveTransfers(stripeAccountId);
+    if (!readiness.ready) {
+      payoutBlocked = readiness;
+      console.log(`[updatePaymentApproval] ⚠️ payout blocked (${readiness.code}) — ${readiness.message}`);
+      stripeWarnings.push({
+        stage:   'payout_blocked',
+        code:    readiness.code,
+        message: `${pendingMsg.tradePro?.fullName ?? 'The trade professional'} could not be paid — ${readiness.message} They have been emailed. The work is approved and the amount is still owed.`,
+      });
+    }
+
+    if (readiness.ready && depositTransferCents > 0 && sourceChargeId) {
+      try {
+        const transfer = await stripe.transfers.create({
+          amount:             depositTransferCents,
+          currency:           'usd',
+          destination:        stripeAccountId,
+          source_transaction: sourceChargeId,
+          description:        `TradeLink — ${pendingMsg.tradePro.professionality} work payment (deposit)`,
+          metadata:           { orderId: String(newOrder._id), siteId: String(siteId) },
+        });
+        transferId = transfer.id;
+        transferredCents += depositTransferCents;
+        console.log(`[updatePaymentApproval] ✅ deposit transfer $${dollarsOf(depositTransferCents)} → ${stripeAccountId} — transfer_id: ${transferId}`);
+      } catch (err) {
+        logStripeError('[updatePaymentApproval] deposit transfer', err);
+        stripeWarnings.push({ stage: 'deposit_transfer', message: TRANSFER_FAILED_FOR_CONTRACTOR });
+        payoutBlocked = { code: 'transfer_failed', message: TRANSFER_FAILED_FOR_TRADE };
+      }
+    }
+
+    if (readiness.ready && depositTransferCents > 0 && !sourceChargeId) {
+      stripeWarnings.push({
+        stage:   'deposit_unavailable',
+        message: 'The deposit could not be charged, so this payment was not sent to the trade professional yet. The work is approved and the amount is still owed.',
+      });
+    }
+
+    // Overage transfer from the extra PI the contractor just paid
+    if (readiness.ready && overageTransferCents > 0 && overagePiId) {
+      try {
+        const overagePI      = await stripe.paymentIntents.retrieve(overagePiId);
+        const overageCharge  = chargeIdOf(overagePI.latest_charge);
+        if (overageCharge) {
+          const ovTr = await stripe.transfers.create({
+            amount:             overageTransferCents,
             currency:           'usd',
             destination:        stripeAccountId,
-            source_transaction: sourceChargeId,
-            description:        `TradeLink — ${pendingMsg.tradePro.professionality} work payment (deposit)`,
+            source_transaction: overageCharge,
+            description:        `TradeLink — ${pendingMsg.tradePro.professionality} work payment (overage)`,
             metadata:           { orderId: String(newOrder._id), siteId: String(siteId) },
           });
-          transferId = transfer.id;
-          transferredCents += Math.round(depositTransfer * 100);
-          console.log(`[updatePaymentApproval] ✅ deposit transfer $${depositTransfer} → ${stripeAccountId} — transfer_id: ${transferId}`);
-        } catch (err) {
-          logStripeError('[updatePaymentApproval] deposit transfer', err);
-          stripeWarnings.push({ stage: 'deposit_transfer', message: TRANSFER_FAILED_FOR_CONTRACTOR });
-          payoutBlocked = { code: 'transfer_failed', message: TRANSFER_FAILED_FOR_TRADE };
+          console.log(`[updatePaymentApproval] ✅ overage transfer $${dollarsOf(overageTransferCents)} → ${stripeAccountId} — transfer_id: ${ovTr.id}`);
+          transferredCents += overageTransferCents;
+          if (!transferId) transferId = ovTr.id; // fallback if no deposit transfer
+        } else {
+          console.error(`[updatePaymentApproval] overage PI ${overagePiId} has no charge — overage part not transferred`);
         }
+      } catch (err) {
+        logStripeError('[updatePaymentApproval] overage transfer', err);
+        stripeWarnings.push({ stage: 'overage_transfer', message: TRANSFER_FAILED_FOR_CONTRACTOR });
+        payoutBlocked = payoutBlocked ?? { code: 'transfer_failed', message: TRANSFER_FAILED_FOR_TRADE };
       }
+    }
 
-      if (readiness.ready && depositTransfer > 0 && !sourceChargeId) {
-        stripeWarnings.push({
-          stage:   'deposit_unavailable',
-          message: 'The deposit could not be charged, so this payment was not sent to the trade professional yet. The work is approved and the amount is still owed.',
-        });
-      }
+    // ── Was the WHOLE payout delivered? ──────────────────────────────────────
+    // A transfer id only proves that one transfer went through. The job counts
+    // as paid when the transferred amount covers the payout. A part that did
+    // not go through stays owed and is delivered from the trade pro's Wallet
+    // (settleOwedTransfers) — it used to be written off as 'paid'.
+    fullyPaid  = !!transferId && transferredCents >= payoutCents;
+    owedAmount = Math.max(0, payoutCents - transferredCents) / 100;
 
-      // Overage transfer from the extra PI the contractor just paid
-      if (readiness.ready && overageTransfer > 0 && overagePiId) {
-        try {
-          const overagePI      = await stripe.paymentIntents.retrieve(overagePiId);
-          const overageCharge  = overagePI.latest_charge ?? null;
-          if (overageCharge) {
-            const ovTr = await stripe.transfers.create({
-              amount:             Math.round(overageTransfer * 100),
-              currency:           'usd',
-              destination:        stripeAccountId,
-              source_transaction: overageCharge,
-              description:        `TradeLink — ${pendingMsg.tradePro.professionality} work payment (overage)`,
-              metadata:           { orderId: String(newOrder._id), siteId: String(siteId) },
-            });
-            console.log(`[updatePaymentApproval] ✅ overage transfer $${overageTransfer} → ${stripeAccountId} — transfer_id: ${ovTr.id}`);
-            transferredCents += Math.round(overageTransfer * 100);
-            if (!transferId) transferId = ovTr.id; // fallback if no deposit transfer
-          } else {
-            console.error(`[updatePaymentApproval] overage PI ${overagePiId} has no charge — overage part not transferred`);
-          }
-        } catch (err) {
-          logStripeError('[updatePaymentApproval] overage transfer', err);
-          stripeWarnings.push({ stage: 'overage_transfer', message: TRANSFER_FAILED_FOR_CONTRACTOR });
-          payoutBlocked = payoutBlocked ?? { code: 'transfer_failed', message: TRANSFER_FAILED_FOR_TRADE };
-        }
-      }
+    if (transferId && !fullyPaid) {
+      const sent = (transferredCents / 100).toFixed(2);
+      const partial = `Only $${sent} of the $${payoutAmount.toFixed(2)} payout could be sent. The remaining $${owedAmount.toFixed(2)} is still owed and will be delivered to the trade professional's wallet.`;
+      console.error(`[updatePaymentApproval] ⚠️ PARTIAL payout for order ${newOrder._id}: sent $${sent} of $${payoutAmount} — $${owedAmount} still owed`);
+      stripeWarnings.push({ stage: 'payout_incomplete', message: partial });
+      payoutBlocked = {
+        code:    'transfer_incomplete',
+        message: `$${sent} of your $${payoutAmount.toFixed(2)} was delivered to your wallet. The remaining $${owedAmount.toFixed(2)} could not be sent yet — it will be delivered the next time you press Payout in your Wallet.`,
+      };
+    }
 
-      // ── Was the WHOLE payout delivered? ──────────────────────────────────────
-      // A transfer id only proves that one transfer went through. The job counts
-      // as paid when the transferred amount covers the payout. A part that did
-      // not go through stays owed and is delivered from the trade pro's Wallet
-      // (settleOwedTransfers) — it used to be written off as 'paid'.
-      const payoutCents = Math.round(payoutAmount * 100);
-      fullyPaid  = !!transferId && transferredCents >= payoutCents;
-      owedAmount = Math.max(0, payoutCents - transferredCents) / 100;
-
-      if (transferId && !fullyPaid) {
-        const sent = (transferredCents / 100).toFixed(2);
-        const partial = `Only $${sent} of the $${payoutAmount.toFixed(2)} payout could be sent. The remaining $${owedAmount.toFixed(2)} is still owed and will be delivered to the trade professional's wallet.`;
-        console.error(`[updatePaymentApproval] ⚠️ PARTIAL payout for order ${newOrder._id}: sent $${sent} of $${payoutAmount} — $${owedAmount} still owed`);
-        stripeWarnings.push({ stage: 'payout_incomplete', message: partial });
-        payoutBlocked = {
-          code:    'transfer_incomplete',
-          message: `$${sent} of your $${payoutAmount.toFixed(2)} was delivered to your wallet. The remaining $${owedAmount.toFixed(2)} could not be sent yet — it will be delivered the next time you press Payout in your Wallet.`,
-        };
-      }
-
-      // Store Stripe IDs + payment status on the order. Written unconditionally so
-      // a skipped or failed payout is still reflected, instead of leaving the order
-      // blank and indistinguishable from one that was never charged at all.
-      await WorkHoursOrder.findByIdAndUpdate(newOrder._id, {
+    // Store the transfer result + payment status on the order. Written
+    // unconditionally so a skipped or failed payout is still reflected. The
+    // money has already moved at this point, so the write is retried; if it
+    // still fails the order keeps its amounts and 'pending' status, and the
+    // wallet's check against Stripe corrects it — it is never left blank.
+    let recordSaved = true;
+    try {
+      await withRetry(() => WorkHoursOrder.findByIdAndUpdate(newOrder._id, {
         stripePaymentIntentId: capturedPiId,
         stripeOveragePaymentIntentId: overagePiId ?? null,
         stripeTransferId:      transferId,
@@ -2319,96 +2654,140 @@ export async function updatePaymentApproval(req, res, next) {
         receiptSent:           false,
         payoutBlockedCode:     fullyPaid ? null : (payoutBlocked?.code    ?? null),
         payoutBlockedReason:   fullyPaid ? null : (payoutBlocked?.message ?? null),
+        settlingAt:            null,
+      }));
+    } catch (writeErr) {
+      recordSaved = false;
+      console.error(`[updatePaymentApproval] ❌ could not record the payout of order ${newOrder._id} (sent ${transferredCents} cents, transfer ${transferId ?? '—'}): ${writeErr.message}`);
+      stripeWarnings.push({
+        stage:   'record_update',
+        message: 'The work is approved, but our records could not be updated right now. They will be corrected automatically — nothing will be paid twice.',
       });
+    }
 
-      // Receipts are proof that money moved, so they are issued ONLY once Stripe
-      // confirms the payout. Issuing one earlier would burn a sequential receipt
-      // number on a non-payment and produce a duplicate when the payout later
-      // clears. When the payout hasn't settled, both parties get a plain notice
-      // instead — no receipt number consumed, no PDF, no false claim of payment.
-      try {
-        const contractor = await Contractor.findById(req.userId).select('companyName email').lean();
-        const contractorEmail = contractor?.email;
-        const tradeName        = pendingMsg.tradePro?.fullName        ?? 'Trade Pro';
-        const tradeProfession  = pendingMsg.tradePro?.professionality ?? '—';
-        const siteDoc          = await Site.findById(siteId).select('name address').lean();
-        const siteName         = siteDoc?.name    ?? '—';
-        const siteAddress      = siteDoc?.address ?? '—';
-        const tradeEmail       = pendingMsg.tradePro?.email;
-        const displayDate      = newOrder.date
-          ? new Date(newOrder.date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
-          : '—';
-
-        // ── Payout did NOT settle in full: notices only, no receipts ────
-        if (!fullyPaid) {
-          const reasonMessage = payoutBlocked?.message
-            ?? 'The payment provider has not confirmed the transfer yet.';
-
-          // Delivered independently. The trade pro's notice is the whole point
-          // of this branch — it is the only thing telling them their payout is
-          // stuck — so it must not depend on the contractor's send succeeding.
-          await deliverMailWarning({
-            to:    contractorEmail,
-            stage: 'contractor_notice_email',
-            build: () => contractorApprovalPendingEmail({
-              contractorName: contractor?.companyName, tradeName, siteName, displayDate,
-              orderSum: lockedSum, reasonMessage,
-            }),
-          }, stripeWarnings);
-
-          await deliverMailWarning({
-            to:    tradeEmail,
-            stage: 'trade_notice_email',
-            build: () => tradePayoutBlockedEmail({
-              // the part that is still owed (the whole payout when nothing was sent)
-              tradeName, siteName, displayDate, payoutAmount: owedAmount || payoutAmount, reasonMessage,
-            }),
-          }, stripeWarnings);
-
-        } else {
-          // ── Payout confirmed: issue numbered receipts + receipt emails ──
-          // Shared with the Stripe webhook so both payment routes produce the
-          // same numbered, ledger-backed record. See utils/receipts.js.
-          const issued = await issueOrderReceipts({
-            order:        newOrder,
-            contractor:   contractor ?? { _id: req.userId },
-            tradePro:     pendingMsg.tradePro,
-            site:         siteDoc,
-            siteId,
-            orderSum:     lockedSum,
-            feeDollars,
-            payoutAmount,
-            feePercent:   PLATFORM_FEE_PERCENT,
-            warnings:     stripeWarnings,
-          });
-
-          // Unchanged meaning: tracks that the contractor's receipt went out.
-          if (issued.contractor?.ok) {
-            await WorkHoursOrder.findByIdAndUpdate(newOrder._id, { receiptSent: true });
+    // ── The unused part of this booking's deposit goes back ──────────────────
+    // Only needed when the hold was already charged by an earlier approval (a
+    // capture made here simply did not take the unused part). It used to stay
+    // with TradeLink until the project was deleted — and for Quick Search
+    // bookings, which have no project, for good.
+    if (closesBooking && dep.pi.status === 'succeeded') {
+      const { pi, record, account } = dep;
+      const unusedCents = account.remainingCents - drawCents;
+      if (unusedCents > 0) {
+        // Never more than Stripe still has on the charge after what belongs to
+        // approved work and to the other bookings.
+        const received    = pi.amount_received ?? pi.amount ?? 0;
+        const othersCents = await siblingsRemainingCents(record);
+        const freeCents   = received - refundedCentsOf(pi) - account.piUsedCents - drawCents - othersCents;
+        const refundCents = Math.min(unusedCents, Math.max(0, freeCents));
+        if (refundCents > 0) {
+          try {
+            await stripe.refunds.create(
+              {
+                payment_intent: pi.id,
+                amount:         refundCents,
+                reason:         'requested_by_customer',
+                metadata:       { orderId: String(newOrder._id), depositMessageId: String(record._id), why: 'unused_deposit_after_approval' },
+              },
+              // the same unused amount of the same booking is refunded once
+              { idempotencyKey: `unused-share-${record._id}-${account.returnedCents}-${refundCents}` }
+            );
+            await setDepositReturned(record._id, account.returnedCents + refundCents);
+            returnedToContractorCents += refundCents;
+            console.log(`[updatePaymentApproval] ✅ refunded unused deposit $${dollarsOf(refundCents)} — PI ${pi.id}, deposit record ${record._id}`);
+          } catch (err) {
+            logStripeError('[updatePaymentApproval] unused deposit refund', err);
+            stripeWarnings.push({
+              stage:   'deposit_refund',
+              message: `The unused part of your deposit ($${dollarsOf(refundCents).toFixed(2)}) could not be returned to your card right now. Please contact TradeLink support.`,
+            });
           }
         }
-      } catch (emailErr) {
-        console.error('[updatePaymentApproval] approval email failed:', emailErr.message);
-        stripeWarnings.push({ stage: 'approval_email', message: 'An email about this approval could not be sent. The approval itself was saved.' });
       }
     }
 
-    const populated = await WorkHoursOrder.findById(newOrder._id)
-      .populate('trade_id', 'fullName professionality photo hourlyRate')
-      .populate('site_id',  'name address')
-      .lean();
+    // Receipts are proof that money moved, so they are issued ONLY once Stripe
+    // confirms the payout. Issuing one earlier would burn a sequential receipt
+    // number on a non-payment and produce a duplicate when the payout later
+    // clears. When the payout hasn't settled, both parties get a plain notice
+    // instead — no receipt number consumed, no PDF, no false claim of payment.
+    // (Skipped when the payout could not be recorded: the receipts are then
+    // issued when the record is corrected.)
+    if (recordSaved) try {
+      const contractor = await Contractor.findById(userId).select('companyName email').lean();
+      const contractorEmail = contractor?.email;
+      const tradeName        = pendingMsg.tradePro?.fullName        ?? 'Trade Pro';
+      const siteDoc          = await Site.findById(siteId).select('name address').lean();
+      const siteName         = siteDoc?.name    ?? '—';
+      const tradeEmail       = pendingMsg.tradePro?.email;
+      const displayDate      = newOrder.date
+        ? new Date(newOrder.date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })
+        : '—';
 
-    res.json({
-      deleted: true,
-      _id:     orderId,
-      order:   populated,
-      // Present only when something went wrong downstream of approval (payout
-      // skipped/failed, receipt email failed). The approval itself succeeded.
-      ...(stripeWarnings.length ? { warnings: stripeWarnings } : {}),
-    });
-  } catch (err) {
-    next(err);
+      // ── Payout did NOT settle in full: notices only, no receipts ────
+      if (!fullyPaid) {
+        const reasonMessage = payoutBlocked?.message
+          ?? 'The payment provider has not confirmed the transfer yet.';
+
+        // Delivered independently. The trade pro's notice is the whole point
+        // of this branch — it is the only thing telling them their payout is
+        // stuck — so it must not depend on the contractor's send succeeding.
+        await deliverMailWarning({
+          to:    contractorEmail,
+          stage: 'contractor_notice_email',
+          build: () => contractorApprovalPendingEmail({
+            contractorName: contractor?.companyName, tradeName, siteName, displayDate,
+            orderSum: billedSum, reasonMessage,
+          }),
+        }, stripeWarnings);
+
+        await deliverMailWarning({
+          to:    tradeEmail,
+          stage: 'trade_notice_email',
+          build: () => tradePayoutBlockedEmail({
+            // the part that is still owed (the whole payout when nothing was sent)
+            tradeName, siteName, displayDate, payoutAmount: owedAmount || payoutAmount, reasonMessage,
+          }),
+        }, stripeWarnings);
+
+      } else {
+        // ── Payout confirmed: issue numbered receipts + receipt emails ──
+        // Shared with the Stripe webhook so both payment routes produce the
+        // same numbered, ledger-backed record. See utils/receipts.js.
+        const issued = await issueOrderReceipts({
+          order:        newOrder,
+          contractor:   contractor ?? { _id: userId },
+          tradePro:     pendingMsg.tradePro,
+          site:         siteDoc,
+          siteId,
+          orderSum:     billedSum,
+          feeDollars,
+          payoutAmount,
+          feePercent:   PLATFORM_FEE_PERCENT,
+          warnings:     stripeWarnings,
+        });
+
+        // Unchanged meaning: tracks that the contractor's receipt went out.
+        if (issued.contractor?.ok) {
+          await WorkHoursOrder.findByIdAndUpdate(newOrder._id, { receiptSent: true });
+        }
+      }
+    } catch (emailErr) {
+      console.error('[updatePaymentApproval] approval email failed:', emailErr.message);
+      stripeWarnings.push({ stage: 'approval_email', message: 'An email about this approval could not be sent. The approval itself was saved.' });
+    }
   }
+
+  return reply(200, {
+    deleted: true,
+    _id:     orderId,
+    order:   await populatedOrder(newOrder._id),
+    // Unused deposit that went back to the contractor's card with this approval
+    ...(returnedToContractorCents > 0 ? { depositReturned: dollarsOf(returnedToContractorCents) } : {}),
+    // Present only when something went wrong downstream of approval (payout
+    // skipped/failed, receipt email failed). The approval itself succeeded.
+    ...(stripeWarnings.length ? { warnings: stripeWarnings } : {}),
+  });
 }
 
 // ── GET /contractor/trade-grades/eligible ────────────────────────────────────

@@ -2,7 +2,7 @@ import Counter from '../models/Counter.js';
 import Receipt from '../models/Receipt.js';
 import WorkHoursOrder from '../models/WorkHoursOrder.js';
 import { deliverMailWarning } from './safeMail.js';
-import { contractorReceiptEmail, tradeReceiptEmail } from '../email_templates/paymentReceipt.js';
+import { contractorReceiptEmail, tradeReceiptEmail, DIRECT_BOOKING_LABEL } from '../email_templates/paymentReceipt.js';
 import { contractorReceiptPdf, tradeReceiptPdf } from '../email_templates/receiptPdf.js';
 
 const PLATFORM_FEE_PERCENT = parseFloat(process.env.STRIPE_PLATFORM_FEE_PERCENT ?? '0');
@@ -99,16 +99,23 @@ export async function issueOrderReceipts({
   feePercent = PLATFORM_FEE_PERCENT,
   warnings,
 }) {
-  const alreadyIssued = await Receipt.countDocuments({ order_id: order._id });
-  if (alreadyIssued > 0) {
-    console.log(`[receipts] order ${order._id} already has ${alreadyIssued} receipt(s) — not issuing again`);
+  // Per side: an order never gets a second contractor receipt or a second
+  // trade receipt. (It used to be "any receipt at all": when the first was
+  // saved and the second failed, the second was never issued.)
+  const issuedTypes = await Receipt.distinct('receipt_type', { order_id: order._id });
+  const needContractor = !issuedTypes.includes('contractor');
+  const needTrade      = !issuedTypes.includes('trade');
+  if (!needContractor && !needTrade) {
+    console.log(`[receipts] order ${order._id} already has its receipts — not issuing again`);
     return { skipped: true };
   }
 
   const tradeName       = tradePro?.fullName        ?? 'Trade Pro';
   const tradeProfession = tradePro?.professionality ?? '—';
-  const siteName        = site?.name    ?? '—';
-  const siteAddress     = site?.address ?? '—';
+  // A Quick Search job has no project. The receipt used to carry "—" for the
+  // project and the address, so the emails were titled "Payment Receipt — — —".
+  const siteName        = site?.name    || DIRECT_BOOKING_LABEL;
+  const siteAddress     = site?.address || '';
   const displayDate     = formatReceiptDate(order.date);
 
   // Shared by the email bodies and the PDFs.
@@ -148,8 +155,8 @@ export async function issueOrderReceipts({
 
   // Delivered independently — neither party's receipt may depend on the other's
   // address existing or their send succeeding.
-  const contractorReceiptNo = await nextReceiptNumber('contractor');
-  const contractorResult = await issueReceipt({
+  const contractorReceiptNo = needContractor ? await nextReceiptNumber('contractor') : null;
+  const contractorResult = !needContractor ? { ok: true, skipped: true } : await issueReceipt({
     receiptDoc: { ...receiptBase, receipt_number: contractorReceiptNo, receipt_type: 'contractor' },
     to:         contractor?.email,
     stage:      'contractor_receipt_email',
@@ -160,8 +167,8 @@ export async function issueOrderReceipts({
   });
 
   // Same format, but shows their payout rather than the full order sum.
-  const tradeReceiptNo = await nextReceiptNumber('trade');
-  const tradeResult = await issueReceipt({
+  const tradeReceiptNo = needTrade ? await nextReceiptNumber('trade') : null;
+  const tradeResult = !needTrade ? { ok: true, skipped: true } : await issueReceipt({
     receiptDoc: { ...receiptBase, receipt_number: tradeReceiptNo, receipt_type: 'trade' },
     to:         tradePro?.email,
     stage:      'trade_receipt_email',
@@ -198,6 +205,7 @@ export async function issueReceiptsForPaidOrder(orderId) {
       .populate('site_id',       'name address')
       .lean();
     if (!order || order.paymentStatus !== 'paid') return { skipped: true };
+    const receiptsDone = () => WorkHoursOrder.updateOne({ _id: orderId }, { receiptsPending: false });
 
     const orderSum     = order.order_sum   ?? 0;
     const payoutAmount = order.payment_sum ?? 0;
@@ -213,13 +221,39 @@ export async function issueReceiptsForPaidOrder(orderId) {
       payoutAmount,
     });
 
+    // Both receipts are on record now — nothing left to retry
+    await receiptsDone();
     if (issued.skipped) return issued;
     // Same meaning as in the approval flow: the contractor's receipt went out.
-    if (issued.contractor?.ok) await WorkHoursOrder.findByIdAndUpdate(orderId, { receiptSent: true });
+    if (issued.contractor?.ok && !issued.contractor.skipped) await WorkHoursOrder.findByIdAndUpdate(orderId, { receiptSent: true });
     console.log(`[receipts] order ${orderId} paid from the wallet — receipts: contractor=${issued.contractor?.ok ? 'sent' : 'NOT sent'} trade=${issued.trade?.ok ? 'sent' : 'NOT sent'}`);
     return issued;
   } catch (err) {
     console.error(`[receipts] could not issue receipts for order ${orderId}: ${err.message}`);
     return { skipped: true, failed: true };
+  }
+}
+
+/**
+ * Tries again for orders that were paid from the Wallet but whose receipts
+ * could not be issued at that moment (a database or mail hiccup). The order was
+ * already 'paid' by then and nothing ever looked at it again, so the receipt was
+ * lost for good. Such orders carry `receiptsPending`; this runs when the trade
+ * pro opens the wallet or presses Payout, and when either side opens Receipts.
+ *
+ * Never throws. At most `limit` orders per call.
+ *
+ * @param filter  e.g. { trade_id } or { contractor_id }
+ * @returns {Promise<number>} how many orders were retried
+ */
+export async function retryPendingReceipts(filter, limit = 10) {
+  try {
+    const pending = await WorkHoursOrder.find({ ...filter, paymentStatus: 'paid', receiptsPending: true })
+      .select('_id').limit(limit).lean();
+    for (const o of pending) await issueReceiptsForPaidOrder(o._id);
+    return pending.length;
+  } catch (err) {
+    console.error(`[receipts] retry pass failed: ${err.message}`);
+    return 0;
   }
 }

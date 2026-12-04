@@ -150,16 +150,37 @@ describe('W5 — approval: a job is paid only when the whole payout was sent', (
     expect(await Receipt.countDocuments()).toBe(0);
   });
 
-  it('deposit could not be charged, extra-payment part sent → NOT paid', async () => {
+  // N4 — a deposit that cannot be charged used to leave an approved, half-paid
+  // job that nothing ever completed. Now nothing is approved until it is charged.
+  it('deposit could not be charged → nothing approved, nothing sent', async () => {
     const { c, tp, pending } = await twoPartJob();
     stripeMock.paymentIntents.capture.mockRejectedValue(new Error('This PaymentIntent could not be captured'));
 
-    await approve(c, pending, { overagePiId: 'pi_over' });
+    const res = await approve(c, pending, { overagePiId: 'pi_over' });
 
-    const order = await theOrder(tp);
-    expect(stripeMock.transfers.create).toHaveBeenCalledOnce();                      // only the $260
-    expect(order).toMatchObject({ paymentStatus: 'failed', transferred_sum: 260 });
-    expect(owedDollars(order)).toBe(100);
+    expect(res.status).toBe(502);
+    expect(res.body.code).toBe('deposit_capture_failed');
+    expect(await theOrder(tp)).toBeNull();
+    expect(stripeMock.transfers.create).not.toHaveBeenCalled();
+  });
+
+  it('…and the retry uses the extra payment already made — the contractor is not charged again', async () => {
+    const { c, tp, pending } = await twoPartJob();
+    const capture = stripeMock.paymentIntents.capture.getMockImplementation();
+    stripeMock.paymentIntents.capture.mockRejectedValueOnce(new Error('This PaymentIntent could not be captured'));
+    await approve(c, pending, { overagePiId: 'pi_over' });
+    stripeMock.paymentIntents.capture.mockImplementation(capture);
+
+    // the page has forgotten the payment id by now
+    const res = await approve(c, pending);
+
+    expect(res.status).toBe(200);
+    expect(stripeMock.paymentIntents.create).not.toHaveBeenCalled();
+    const sent = stripeMock.transfers.create.mock.calls.map(([a]) => [a.amount, a.source_transaction]);
+    expect(sent).toEqual([[DEPOSIT, 'ch_dep'], [REST, 'ch_over']]);
+    expect(await theOrder(tp)).toMatchObject({
+      paymentStatus: 'paid', transferred_sum: 360, stripeOveragePaymentIntentId: 'pi_over',
+    });
   });
 
   it('nothing sent at all → owed in full, as before', async () => {
