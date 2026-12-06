@@ -41,3 +41,9 @@ export function notifyMessageParticipants(messages) {
   }
   if (pending.size && !timer) timer = setTimeout(flush, NOTIFY_DELAY_MS);
 }
+
+/** The trade pro's wallet balance changed (e.g. money cleared at Stripe). */
+export function notifyWallet(tradeProId) {
+  if (!io || !tradeProId) return;
+  io.to(roomFor('trade', tradeProId)).emit('wallet:changed', { at: Date.now() });
+}

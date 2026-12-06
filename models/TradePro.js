@@ -80,6 +80,8 @@ const tradeProSchema = new Schema(
     // ── Stripe Connect — store only Stripe IDs, never card data ─
     stripeAccountId: { type: String,  default: null  }, // Stripe wallet (Custom connected account)
     stripeOnboarded: { type: Boolean, default: false }, // true once a payout bank is attached
+    // Wallet money (cents) the pro was last told is ready to pay out - see utils/walletReady.js
+    walletNotifiedCents: { type: Number, default: 0 },
 
     // ── Session tracking ─────────────────────────────────────
     isLoggedIn:           { type: Boolean, default: false },

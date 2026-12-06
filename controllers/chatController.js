@@ -1,14 +1,18 @@
+import mongoose from 'mongoose';
 import Chat from '../models/Chat.js';
 import TradePro from '../models/TradePro.js';
+import Contractor from '../models/Contractor.js';
 import Site from '../models/Site.js';
 import Message from '../models/Message.js';
 import { uploadChatFile as cloudinaryUploadChatFile } from '../utils/cloudinary.js';
-import { parseChatKey, checkChatAccess, chatRoom, chatFilter, DIRECT } from '../utils/chatAccess.js';
-import { roomFor } from '../utils/realtime.js';
-import { chatRef } from '../utils/chatSocket.js';
+import { parseChatKey, checkChatAccess, chatFilter, DIRECT, storedSiteName, directLinkFilter, isId } from '../utils/chatAccess.js';
+import {
+  CHAT_PAGE, cleanChatText, unreadField, appendChatMessage, markChatRead, announceMessage, announceRead,
+} from '../utils/chatMessages.js';
 import path from 'path';
 
 const callerOf = (req) => ({ userId: req.userId, userType: req.userType });
+const oid = (v) => new mongoose.Types.ObjectId(String(v));
 
 // The chat as the caller may see it. The stored chat carries the project's real
 // name (for the contractor); a trade pro the contractor has not confirmed yet
@@ -16,32 +20,92 @@ const callerOf = (req) => ({ userId: req.userId, userType: req.userType });
 const chatFor = (chat, access) =>
   (chat && access.site ? { ...chat, siteName: access.siteLabel ?? '' } : chat);
 
-/** Returns the chat for this key, creating it (empty) the first time. */
+// Only the newest messages are read from the database (one more than a page,
+// to know whether older ones exist). Opening a chat used to read and send the
+// whole conversation every time.
+const NEWEST = { messages: { $slice: -(CHAT_PAGE + 1) } };
+
+// → the chat with its newest page of messages and `hasMore` (older ones exist).
+// The unread counters are for the server's own use — they are not sent out.
+const newestPage = (chat) => {
+  const { unreadContractor, unreadTrade, ...rest } = chat;   // eslint-disable-line no-unused-vars
+  const all     = rest.messages ?? [];
+  const hasMore = all.length > CHAT_PAGE;
+  return { ...rest, messages: hasMore ? all.slice(-CHAT_PAGE) : all, hasMore };
+};
+
+/** Returns the chat for this key (newest page of messages), creating it (empty) the first time. */
 async function findOrCreateChat(key, siteName = '') {
-  let chat = await Chat.findOne(chatFilter(key)).lean();
+  let chat = await Chat.findOne(chatFilter(key), NEWEST).lean();
+  // Direct chats made before they stored the contractor's name
+  if (chat && !key.siteId && siteName && chat.siteName !== siteName) {
+    await Chat.updateOne({ _id: chat._id }, { siteName }, { timestamps: false });
+    chat = { ...chat, siteName };
+  }
   if (!chat) {
     const pro = await TradePro.findById(key.tradeProId).select('fullName').lean();
     try {
       chat = (await Chat.create({ ...chatFilter(key), siteName, tradeName: pro?.fullName ?? '', messages: [] })).toObject();
     } catch (err) {
       if (err?.code !== 11000) throw err;            // created at the same moment by the other side
-      chat = await Chat.findOne(chatFilter(key)).lean();
+      chat = await Chat.findOne(chatFilter(key), NEWEST).lean();
     }
   }
+  return newestPage(chat);
+}
+
+// Opening a chat = reading it: the caller's unread count for it goes to 0 and
+// their badges / lists are told to refresh.
+async function openChat(req, key, access) {
+  const chat = await findOrCreateChat(key, await storedSiteName(key, access));
+  if (await markChatRead(key, req.userType)) announceRead(req.app.get('io'), key, callerOf(req));
   return chat;
 }
 
 // GET /api/chat/:contractorId/:tradeProId/:siteId
 // siteId = a project id, or 'direct' for a quick-search booking with no project.
-// Returns (or creates) the chat thread between this contractor and trade pro.
+// Returns (or creates) the chat thread between this contractor and trade pro,
+// with its newest messages; `hasMore` says older ones can be asked for (below).
 export async function getOrCreateChat(req, res, next) {
   try {
     const key    = parseChatKey(req.params);
     const access = await checkChatAccess(callerOf(req), key);
     if (!access.ok) return res.status(access.status).json({ message: access.message });
 
-    const chat = await findOrCreateChat(key, access.site?.name ?? '');
+    const chat = await openChat(req, key, access);
     res.json({ chat: chatFor(chat, access) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// GET /api/chat/:contractorId/:tradeProId/:siteId/earlier?before=<message id>
+// The page of messages just before the given one → { messages, hasMore }
+export async function getEarlierMessages(req, res, next) {
+  try {
+    const key    = parseChatKey(req.params);
+    const access = await checkChatAccess(callerOf(req), key);
+    if (!access.ok) return res.status(access.status).json({ message: access.message });
+    if (!isId(req.query.before)) return res.status(400).json({ message: 'Invalid message id' });
+
+    const [row] = await Chat.aggregate([
+      { $match: {
+        contractorId: oid(key.contractorId),
+        tradeProId:   oid(key.tradeProId),
+        siteId:       key.siteId ? oid(key.siteId) : null,
+      } },
+      { $project: { messages: 1, idx: { $indexOfArray: ['$messages._id', oid(req.query.before)] } } },
+      { $project: {
+        hasMore:  { $gt: ['$idx', CHAT_PAGE] },
+        messages: { $cond: [
+          { $lte: ['$idx', 0] },
+          [],                                        // not found, or already the first message
+          { $slice: ['$messages', { $max: [0, { $subtract: ['$idx', CHAT_PAGE] }] }, { $min: [CHAT_PAGE, '$idx'] }] },
+        ] },
+      } },
+    ]);
+
+    res.json({ messages: row?.messages ?? [], hasMore: !!row?.hasMore });
   } catch (err) {
     next(err);
   }
@@ -69,36 +133,19 @@ export async function uploadChatFile(req, res, next) {
     // so the resulting URL ends in .docx / .pdf and browsers download correctly
     const result = await cloudinaryUploadChatFile(req.file.buffer, req.file.originalname);
 
-    const msgData = {
+    const saved = await appendChatMessage(key, access, {
       sender,
-      text:          String(req.body.text ?? '').trim(),
+      // The caption follows the same length limit as a typed message — it had none
+      text:          cleanChatText(req.body.text),
       fileUrl:       result.secure_url,
       filePublicId:  result.public_id,
       fileName:      req.file.originalname,
       fileType,
       timestamp:     new Date(),
-    };
-
-    await findOrCreateChat(key, access.site?.name ?? '');
-    const chat  = await Chat.findOneAndUpdate(chatFilter(key), { $push: { messages: msgData } }, { new: true });
-    const saved = chat.messages[chat.messages.length - 1];
+    });
 
     // Broadcast via socket.io (attached to app)
-    const io = req.app.get('io');
-    if (io) {
-      io.to(chatRoom(key)).emit('new_message', {
-        _id:       saved._id,
-        sender:    saved.sender,
-        text:      saved.text,
-        fileUrl:   saved.fileUrl,
-        fileName:  saved.fileName,
-        fileType:  saved.fileType,
-        timestamp: saved.timestamp,
-        ...chatRef(key),   // which chat this is for — see utils/chatSocket.js
-      });
-      io.to(roomFor('contractor', key.contractorId)).to(roomFor('trade', key.tradeProId))
-        .emit('chat:changed', { siteId: key.roomSite });
-    }
+    announceMessage(req.app.get('io'), key, saved);
 
     res.json({ ok: true, message: saved });
   } catch (err) {
@@ -116,7 +163,7 @@ export async function getTradeChat(req, res, next) {
     const access = await checkChatAccess(callerOf(req), key);
     if (!access.ok) return res.status(access.status).json({ message: access.message });
 
-    const chat = await findOrCreateChat(key, access.site?.name ?? '');
+    const chat = await openChat(req, key, access);
     res.json({ chat: chatFor(chat, access), contractorId: key.contractorId });
   } catch (err) {
     next(err);
@@ -131,56 +178,94 @@ export async function getTradeDirectChat(req, res, next) {
     const access = await checkChatAccess(callerOf(req), key);
     if (!access.ok) return res.status(access.status).json({ message: access.message });
 
-    const chat = await findOrCreateChat(key);
+    const chat = await openChat(req, key, access);
     res.json({ chat, contractorId: key.contractorId });
   } catch (err) {
     next(err);
   }
 }
 
-// GET /api/chat/direct/partners — contractor side: trade pros they booked or
-// asked through the quick search (no project), newest activity first, with the
-// last chat message if there is one.
+// Direct chats seen from each side: which field is "me" and which is the other
+// person, on a request/booking (Message) and on a chat (Chat).
+const SIDES = {
+  contractor: { mine: 'contractorId', other: 'tradeProId',   otherOnMessage: 'tradePro' },
+  trade:      { mine: 'tradeProId',   other: 'contractorId', otherOnMessage: 'contractor' },
+};
+
+// GET /api/chat/direct/partners — the people the caller has a direct
+// (no-project) chat with: for a contractor the trade pros they asked or booked
+// through the quick search, for a trade pro the contractors who asked or booked
+// them. Newest activity first, with the last chat message and how many
+// messages the caller has not read yet.
 export async function getDirectChatPartners(req, res, next) {
   try {
-    if (req.userType !== 'contractor') return res.status(403).json({ message: 'Contractors only' });
+    const side = SIDES[req.userType];
+    if (!side) return res.status(403).json({ message: 'Not authorised' });
 
-    const [msgs, chats] = await Promise.all([
-      Message.find({ contractor: req.userId, site: null }).select('tradePro tradeName requestedDate createdAt').sort({ createdAt: -1 }).lean(),
-      Chat.find({ contractorId: req.userId, siteId: null }).select('tradeProId messages updatedAt').lean(),
-    ]);
+    const links = await Message.find(directLinkFilter({ [side.mine]: req.userId }))
+      .select('tradePro contractor requestedDate createdAt').sort({ createdAt: -1 }).lean();
 
-    const byPro = new Map();
-    for (const m of msgs) {
-      const id = String(m.tradePro);
-      if (!byPro.has(id)) byPro.set(id, { tradeProId: id, lastActivity: m.createdAt, lastDate: m.requestedDate ?? null });
+    const byPartner = new Map();                      // newest request / booking per person
+    for (const m of links) {
+      const id = m[side.otherOnMessage] ? String(m[side.otherOnMessage]) : null;
+      if (id && !byPartner.has(id)) byPartner.set(id, { partnerId: id, lastActivity: m.createdAt, lastDate: m.requestedDate || null });
     }
-    const chatByPro = new Map(chats.map((c) => [String(c.tradeProId), c]));
-    for (const [id, c] of chatByPro) if (!byPro.has(id)) byPro.set(id, { tradeProId: id, lastActivity: c.updatedAt, lastDate: null });
+    const ids = [...byPartner.keys()];
 
-    const pros = await TradePro.find({ _id: { $in: [...byPro.keys()] } }).select('fullName photo professionality').lean();
-    const proById = new Map(pros.map((p) => [String(p._id), p]));
+    const [chats, people] = await Promise.all([
+      // Only the LAST message of each chat is read — this used to read every
+      // whole conversation just to show one line
+      Chat.find({ [side.mine]: req.userId, siteId: null, [side.other]: { $in: ids } })
+        .select({ contractorId: 1, tradeProId: 1, unreadContractor: 1, unreadTrade: 1, messages: { $slice: -1 } }).lean(),
+      req.userType === 'contractor'
+        ? TradePro.find({ _id: { $in: ids } }).select('fullName photo professionality').lean()
+        : Contractor.find({ _id: { $in: ids } }).select('companyName').lean(),
+    ]);
+    const chatByPartner = new Map(chats.map((c) => [String(c[side.other]), c]));
+    const personById    = new Map(people.map((p) => [String(p._id), p]));
+    const mineUnread    = unreadField(req.userType);
 
-    const partners = [...byPro.values()]
-      .filter((p) => proById.has(p.tradeProId))
+    const partners = [...byPartner.values()]
+      .filter((p) => personById.has(p.partnerId))
       .map((p) => {
-        const pro  = proById.get(p.tradeProId);
-        const chat = chatByPro.get(p.tradeProId);
-        const last = chat?.messages?.[chat.messages.length - 1] ?? null;
+        const person = personById.get(p.partnerId);
+        const chat   = chatByPartner.get(p.partnerId);
+        const last   = chat?.messages?.[chat.messages.length - 1] ?? null;
         const lastAt = last?.timestamp && new Date(last.timestamp) > new Date(p.lastActivity) ? last.timestamp : p.lastActivity;
         return {
-          tradeProId: p.tradeProId,
-          fullName:   pro.fullName,
-          photo:      pro.photo ?? null,
-          trade:      pro.professionality ?? null,
-          lastDate:   p.lastDate,
-          lastMessage: last ? { text: last.text || (last.fileName ? `📎 ${last.fileName}` : ''), sender: last.sender, at: last.timestamp } : null,
+          partnerId:    p.partnerId,
+          contractorId: req.userType === 'contractor' ? String(req.userId) : p.partnerId,
+          tradeProId:   req.userType === 'contractor' ? p.partnerId : String(req.userId),
+          fullName:     req.userType === 'contractor' ? person.fullName : person.companyName,
+          photo:        person.photo ?? null,
+          trade:        person.professionality ?? null,
+          lastDate:     p.lastDate,
+          lastMessage:  last ? { text: last.text || (last.fileName ? `📎 ${last.fileName}` : ''), sender: last.sender, at: last.timestamp } : null,
           lastAt,
+          unread:       chat?.[mineUnread] ?? 0,
         };
       })
       .sort((a, b) => new Date(b.lastAt) - new Date(a.lastAt));
 
     res.json({ partners });
+  } catch (err) {
+    next(err);
+  }
+}
+
+// GET /api/chat/direct/unread — how many direct-chat messages the caller has
+// not read yet (for the 💬 badge) → { count, chats }
+export async function getDirectChatUnread(req, res, next) {
+  try {
+    const side = SIDES[req.userType];
+    if (!side) return res.status(403).json({ message: 'Not authorised' });
+
+    const ids   = await Message.distinct(side.otherOnMessage, directLinkFilter({ [side.mine]: req.userId }));
+    const field = unreadField(req.userType);
+    const chats = await Chat.find({ [side.mine]: req.userId, siteId: null, [side.other]: { $in: ids }, [field]: { $gt: 0 } })
+      .select(field).lean();
+
+    res.json({ count: chats.reduce((sum, c) => sum + (c[field] ?? 0), 0), chats: chats.length });
   } catch (err) {
     next(err);
   }

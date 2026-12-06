@@ -27,6 +27,9 @@ export const stripeMock = {
     create: vi.fn(),
     list:   vi.fn(),
   },
+  balanceTransactions: {
+    list: vi.fn(),
+  },
   paymentIntents: {
     create:   vi.fn(),
     retrieve: vi.fn(),
@@ -82,6 +85,8 @@ export function resetStripeMock() {
   }));
   // Stripe's own record of transfers already made — none by default.
   stripeMock.transfers.list.mockReset().mockResolvedValue({ data: [], has_more: false });
+  // The pro's own balance history (when each job's money clears) — none by default
+  stripeMock.balanceTransactions.list.mockReset().mockResolvedValue({ data: [], has_more: false });
 
   stripeMock.paymentIntents.create.mockReset().mockImplementation(async ({ amount }) => ({
     id:            'pi_test_created',

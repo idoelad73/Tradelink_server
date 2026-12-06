@@ -1,15 +1,8 @@
-import Chat from '../models/Chat.js';
-import TradePro from '../models/TradePro.js';
-import { parseChatKey, checkChatAccess, chatRoom, chatFilter } from './chatAccess.js';
-import { roomFor } from './realtime.js';
+import { parseChatKey, checkChatAccess, chatRoom, isChatParty } from './chatAccess.js';
+import { chatRef, cleanChatText, appendChatMessage, markChatRead, announceMessage, announceRead } from './chatMessages.js';
 
-/**
- * Which chat a broadcast message belongs to. The browser keeps ONE socket for
- * the whole session and can be in several chat rooms, so every 'new_message'
- * says which chat it is for — without it a message for chat A was shown inside
- * whichever chat happened to be open.
- */
-export const chatRef = (key) => ({ contractorId: key.contractorId, tradeProId: key.tradeProId, siteId: key.roomSite });
+// Which chat a broadcast message belongs to — see utils/chatMessages.js
+export { chatRef };
 
 /**
  * Socket handlers for chat rooms (project chats and direct, no-project chats).
@@ -32,11 +25,24 @@ export function registerChatSocket(io, socket) {
     }
   };
 
+  // Joining takes a moment (the access check reads the database), leaving does
+  // not. So a chat opened and closed at once was LEFT first and JOINED after —
+  // the socket stayed in the room of a closed chat. Each join therefore takes a
+  // ticket for its room; leaving (or a newer join) cancels the ticket, and a
+  // join whose ticket is no longer the room's does nothing.
+  const joinTickets = new Map();   // room → ticket of the join still wanted
+
   socket.on('join_chat', guarded(async (payload) => {
-    const key = parseChatKey(payload);
+    const key    = parseChatKey(payload);
+    const room   = key ? chatRoom(key) : null;
+    const ticket = {};
+    if (room) joinTickets.set(room, ticket);
+
     const access = await checkChatAccess(user, key).catch(() => ({ ok: false }));
+    const wanted = room && joinTickets.get(room) === ticket;
+    if (wanted) joinTickets.delete(room);
     if (!access.ok) return socket.emit('chat_error', { message: access.message ?? 'Not authorised', ...(key && chatRef(key)) });
-    const room = chatRoom(key);
+    if (!wanted) return;                               // closed (or opened again) meanwhile
     socket.join(room);
     socket.currentRoom = room;
   }));
@@ -45,42 +51,37 @@ export function registerChatSocket(io, socket) {
   socket.on('leave_chat', guarded(async (payload) => {
     const key = parseChatKey(payload);
     if (!key) return;
-    socket.leave?.(chatRoom(key));
-    if (socket.currentRoom === chatRoom(key)) socket.currentRoom = null;
+    const room = chatRoom(key);
+    joinTickets.delete(room);                          // a join still being checked must not go through
+    socket.leave(room);
+    if (socket.currentRoom === room) socket.currentRoom = null;
   }));
 
   socket.on('send_message', guarded(async (payload) => {
-    const text = typeof payload?.text === 'string' ? payload.text.trim() : '';
+    const text = cleanChatText(payload?.text);
     if (!text) return;
     const key = parseChatKey(payload);
     const access = await checkChatAccess(user, key).catch(() => ({ ok: false }));
     if (!access.ok) return socket.emit('chat_error', { message: access.message ?? 'Not authorised', ...(key && chatRef(key)) });
 
     const sender = socket.userType === 'trade' ? 'trade' : 'contractor';
-    const msg    = { sender, text: text.slice(0, 4000), timestamp: new Date() };
 
     try {
-      const existing = await Chat.exists(chatFilter(key));
-      const extra = existing ? {} : {
-        siteName:  access.site?.name ?? '',
-        tradeName: (await TradePro.findById(key.tradeProId).select('fullName').lean())?.fullName ?? '',
-      };
-      const chat = await Chat.findOneAndUpdate(
-        chatFilter(key),
-        { $push: { messages: msg }, ...(Object.keys(extra).length && { $setOnInsert: extra }) },
-        { new: true, upsert: true },
-      );
-      const saved = chat.messages[chat.messages.length - 1];
-
-      io.to(chatRoom(key)).emit('new_message', {
-        _id: saved._id, sender: saved.sender, text: saved.text, timestamp: saved.timestamp,
-        ...chatRef(key),
-      });
-      // Both people's chat lists / badges refresh even if the chat isn't open
-      io.to(roomFor('contractor', key.contractorId)).to(roomFor('trade', key.tradeProId))
-        .emit('chat:changed', { siteId: key.roomSite });
+      const saved = await appendChatMessage(key, access, { sender, text, timestamp: new Date() });
+      // The open chat shows it; both people's chat lists / badges refresh even
+      // if the chat isn't open
+      announceMessage(io, key, saved);
     } catch {
       socket.emit('chat_error', { message: 'Failed to save message', ...chatRef(key) });
     }
+  }));
+
+  // The chat is open on this person's screen and a message just arrived in it
+  // → it is read. Only the caller's own count is touched, so being one of the
+  // two people is all that has to be checked.
+  socket.on('mark_read', guarded(async (payload) => {
+    const key = parseChatKey(payload);
+    if (!isChatParty(user, key)) return;
+    if (await markChatRead(key, socket.userType)) announceRead(io, key, user);
   }));
 }

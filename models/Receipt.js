@@ -21,6 +21,12 @@ const receiptSchema = new mongoose.Schema({
   fee_sum:               Number,
   payment_sum:           Number,
   paymentStatus:         { type: String, default: 'paid' },
+  // Where the trade pro's money for this job is (see utils/receiptPayout.js):
+  //   'paid'   — paid, waiting in the pro's TradeLink wallet (not at a bank yet)
+  //   'payout' — sent to the pro's bank by payout `payout_id`
+  money_transfer_status: { type: String, enum: ['paid', 'payout'], default: 'paid' },
+  payout_id:             { type: String, default: null },   // Stripe payout (po_…)
+  payout_at:             { type: Date,   default: null },
 
   // ── Delivery tracking ──────────────────────────────────────────────────────
   // A receipt number is allocated because the money moved, so the document is

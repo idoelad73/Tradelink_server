@@ -21,6 +21,10 @@ const chatSchema = new Schema(
     siteName:     { type: String, default: '' },
     tradeName:    { type: String, default: '' },  // trade pro's full name
     messages:     [messageSchema],
+    // Messages each side has not seen yet (see utils/chatMessages.js):
+    // sent by the trade pro and not yet seen by the contractor, and the reverse.
+    unreadContractor: { type: Number, default: 0 },
+    unreadTrade:      { type: Number, default: 0 },
   },
   { timestamps: true }
 );

@@ -4,6 +4,8 @@ import TradePro from '../models/TradePro.js';
 import WorkHoursOrder from '../models/WorkHoursOrder.js';
 import { ensureTradeStripeAccount } from '../utils/tradeStripeAccount.js';
 import { deliverMail } from '../utils/safeMail.js';
+import { resetWalletNotice } from '../utils/walletReady.js';
+import { markReceiptsPaidOut, revertPayout, orderAvailability } from '../utils/receiptPayout.js';
 import { walletBankChangedEmail, walletPayoutSentEmail } from '../email_templates/walletNotice.js';
 import { cents, deliveredCents, owedCents, owedDollars } from '../utils/orderPayout.js';
 import { publicStripeMessage, logStripeError } from '../utils/stripeErrors.js';
@@ -367,6 +369,12 @@ export async function getWallet(req, res, next) {
         failureCode:    p.status === 'failed' ? (p.failure_code ?? null) : null,
         failureMessage: p.status === 'failed' ? (p.failure_message ?? null) : null,
       }));
+      // A payout the bank sent back: its receipts are 'paid' (in the wallet)
+      // again — also covered by the payout.failed webhook, this catches it
+      // when the webhook isn't set up
+      for (const p of payouts) {
+        if (['failed', 'canceled'].includes(p.status)) await revertPayout(p.id).catch(() => {});
+      }
     }
 
     res.json({
@@ -658,6 +666,11 @@ async function runPayout(req, res) {
       const replayed = payout.lastResponse?.headers?.['idempotent-replayed'] === 'true';
       console.log(`[wallet] payout ${payout.id} $${dollars(available)} → ${accountId} bank ••${bank.last4}${replayed ? ' (repeat of an earlier request — nothing new sent)' : ''}`);
       const arrival = payout.arrival_date ? new Date(payout.arrival_date * 1000).toISOString().slice(0, 10) : null;
+      // Everything announced as "ready" was just paid out — the next money that
+      // clears gets its own "ready to pay out" email (utils/walletReady.js)
+      await resetWalletNotice(pro._id, 0).catch(() => {});
+      // The receipts of the jobs this payout covers: 'paid' → 'payout'
+      await markReceiptsPaidOut(pro._id, payout, await orderAvailability(accountId)).catch((err) => console.error(`[wallet] receipts not marked for ${payout.id}: ${err.message}`));
       if (!replayed) await deliverMail({
         to:    pro.email,
         stage: 'wallet_payout_sent',

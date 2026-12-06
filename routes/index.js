@@ -298,10 +298,14 @@ router.delete('/admin/tradepros/:id', protect, adminOnly, async (req, res, next)
 router.get('/admin/sites', protect, adminOnly, async (_req, res, next) => {
   try {
     const sites = await Site.find({})
-      .select('name type address zip city tradesNeeded photo status')
+      .select('name type address zip city tradesNeeded photo status contractor')
+      .populate('contractor', 'companyName')
       .sort({ createdAt: -1 })
       .lean();
-    res.json({ sites });
+    // The contractor each project belongs to (its company name), for the admin list
+    res.json({ sites: sites.map(({ contractor, ...s }) => ({
+      ...s, contractorId: contractor?._id ?? null, contractor_name: contractor?.companyName ?? null,
+    })) });
   } catch (err) {
     next(err);
   }
@@ -401,6 +405,12 @@ router.get('/admin/orders', protect, adminOnly, async (_req, res, next) => {
       .sort({ createdAt: -1 })
       .lean();
 
+    // Where the trade pro's money for each job is: 'paid' (in their wallet)
+    // or 'payout' (sent to their bank) — from the job's trade receipt
+    const receipts = await Receipt.find({ order_id: { $in: orders.map((o) => o._id) }, receipt_type: 'trade' })
+      .select('order_id money_transfer_status payout_id payout_at').lean();
+    const transferOf = new Map(receipts.map((r) => [String(r.order_id), r]));
+
     res.json({
       orders: orders.map(o => ({
         _id:             o._id,
@@ -417,6 +427,9 @@ router.get('/admin/orders', protect, adminOnly, async (_req, res, next) => {
         payment_sum:     o.payment_sum,
         fee_sum:         o.fee_sum,
         receiptSent:     o.receiptSent,
+        money_transfer_status: transferOf.get(String(o._id))?.money_transfer_status ?? null,   // null = no receipt yet
+        payout_id:       transferOf.get(String(o._id))?.payout_id ?? null,
+        payout_at:       transferOf.get(String(o._id))?.payout_at ?? null,
       })),
     });
   } catch (err) {

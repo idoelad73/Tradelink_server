@@ -353,7 +353,8 @@ describe('W4 — money that already reached the trade pro is never sent again', 
 
     await payout(pro);
 
-    expect(stripeMock.transfers.list).toHaveBeenCalledTimes(2);
+    // (later calls: matching the payout to its receipts — utils/receiptPayout.js)
+    expect(stripeMock.transfers.list.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(stripeMock.transfers.list.mock.calls[0][0]).toMatchObject({ destination: 'acct_w', limit: 100 });
     expect(stripeMock.transfers.list.mock.calls[1][0].starting_after).toBe('tr_p1');
     expect(stripeMock.transfers.create).not.toHaveBeenCalled();

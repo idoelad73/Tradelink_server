@@ -73,9 +73,15 @@ describe('Direct chat — REST', () => {
     expect(res.body.partners[0]).toMatchObject({ trade: 'Painter', lastMessage: { text: 'On my way', sender: 'trade' } });
   });
 
-  it('the partners list is for contractors only', async () => {
+  // It used to be for contractors only (403 for a trade pro), so a trade pro
+  // had no list of their direct chats at all — see directChatFixesD1toD10.test.js
+  it('a trade pro has a partners list too — the contractors who asked or booked them', async () => {
+    const contractor = await createContractor({ companyName: 'Acme Builders' });
     const pro = await createTradePro();
-    expect((await request(app).get('/api/chat/direct/partners').set(asTrade(pro))).status).toBe(403);
+    await directBooking(contractor, pro);
+    const res = await request(app).get('/api/chat/direct/partners').set(asTrade(pro));
+    expect(res.status).toBe(200);
+    expect(res.body.partners.map((p) => p.fullName)).toEqual(['Acme Builders']);
   });
 });
 
@@ -125,5 +131,36 @@ describe('Chat — socket handlers are access-checked', () => {
     expect(s.joined).toEqual([]);
     expect(s.emitted.every((e) => e.ev === 'chat_error')).toBe(true);
     expect(await Chat.countDocuments()).toBe(0);
+  });
+});
+
+describe('Direct chat — stored name', () => {
+  it('stores the contractor\'s name as siteName (a direct chat has no project)', async () => {
+    const contractor = await createContractor({ companyName: 'Ido solutions' });
+    const pro = await createTradePro();
+    await directBooking(contractor, pro);
+
+    await request(app).get(`/api/chat/trade/direct/${contractor._id}`).set(asTrade(pro)).expect(200);
+    expect((await Chat.findOne({ siteId: null }).lean()).siteName).toBe('Ido solutions');
+  });
+
+  it('fills in the name on a direct chat saved before, without one', async () => {
+    const contractor = await createContractor({ companyName: 'Ido solutions' });
+    const pro = await createTradePro();
+    await directBooking(contractor, pro);
+    await Chat.create({ contractorId: contractor._id, tradeProId: pro._id, siteId: null, siteName: '', messages: [] });
+
+    const res = await request(app).get(`/api/chat/${contractor._id}/${pro._id}/direct`).set(asContractor(contractor));
+    expect(res.body.chat.siteName).toBe('Ido solutions');
+    expect((await Chat.findOne({ siteId: null }).lean()).siteName).toBe('Ido solutions');
+  });
+
+  it('a project chat still stores the project name', async () => {
+    const contractor = await createContractor({ companyName: 'Ido solutions' });
+    const pro = await createTradePro();
+    const site = await createSite(contractor, { name: 'Church' });
+    await Message.create({ tradePro: pro._id, contractor: contractor._id, site: site._id, type: 'approval', status: 'approved', senderType: 'contractor', tradeName: 'Painter' });
+    await request(app).get(`/api/chat/${contractor._id}/${pro._id}/${site._id}`).set(asContractor(contractor)).expect(200);
+    expect((await Chat.findOne({ siteId: site._id }).lean()).siteName).toBe('Church');
   });
 });

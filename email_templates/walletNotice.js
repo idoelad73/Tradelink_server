@@ -68,3 +68,19 @@ export function walletPayoutSentEmail({ tradeName, amount, bank, arrivalDate, at
   });
   return { subject, html };
 }
+
+// Money finished clearing at Stripe and can now be paid out.
+export function walletMoneyReadyEmail({ tradeName, amount, walletUrl }) {
+  const amt = `$${Number(amount ?? 0).toFixed(2)}`;
+  const subject = `💰 ${amt} is ready to pay out from your TradeLink wallet`;
+  const html = shell({
+    greetingName: tradeName,
+    headline:     'Money ready to pay out',
+    accent:       'linear-gradient(135deg,#0ea5e9,#f59e0b)',
+    bodyHtml: `
+      <p style="${P}">Good news — your earnings have cleared. <b>${amt}</b> is now available in your TradeLink wallet.</p>
+      <p style="${P}">Open your wallet and press <b>Payout</b> to send it to your bank (usually arrives in 1–2 business days).</p>
+      ${walletUrl ? `<p style="text-align:center;margin:22px 0"><a href="${esc(walletUrl)}" style="display:inline-block;background:#0ea5e9;color:#fff;font-weight:700;text-decoration:none;padding:12px 26px;border-radius:12px">Open my wallet</a></p>` : ''}`,
+  });
+  return { subject, html };
+}

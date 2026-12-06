@@ -5,6 +5,8 @@ import TradePro       from '../models/TradePro.js';
 import Message        from '../models/Message.js';
 import { issueOrderReceipts } from '../utils/receipts.js';
 import { BOOKING_TYPES, DEPOSIT_HELD } from '../utils/depositLedger.js';
+import { handleBalanceAvailable } from '../utils/walletReady.js';
+import { revertPayout } from '../utils/receiptPayout.js';
 
 // Platform fee % read from .env — e.g. STRIPE_PLATFORM_FEE_PERCENT=5  means 5%
 const PLATFORM_FEE_PERCENT = parseFloat(process.env.STRIPE_PLATFORM_FEE_PERCENT ?? '0');
@@ -308,6 +310,18 @@ export async function handleWebhook(req, res) {
         }
         break;
       }
+
+      // ── A trade pro's wallet money finished clearing (Connect event) ──────
+      // Needs "balance.available" on the Connected-accounts webhook endpoint.
+      case 'balance.available':
+        await handleBalanceAvailable(event.account, event.data.object);
+        break;
+
+      // ── A wallet payout was sent back / canceled: money is in the wallet again
+      case 'payout.failed':
+      case 'payout.canceled':
+        await revertPayout(event.data.object.id);
+        break;
 
       default:
         // Silently ignore all other event types
