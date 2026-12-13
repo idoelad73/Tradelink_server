@@ -36,9 +36,19 @@ const messageSchema = new Schema(
     tradeName:      { type: String,  default: '' }, // e.g. 'Painter' — which trade slot this fills
     workersOffered: { type: Number,  default: 1    }, // how many workers this TradePro is offering
     totalHours:     { type: Number,  default: null }, // total job hours — set by contractor on direct-search requests
+    // The trade pro's hourly rate when the contractor sent the request — kept on
+    // the request and on the booking made from it. A different rate at the
+    // moment the trade pro says yes means the contractor has to confirm the
+    // booking (and with it the new rate): utils/bookingFlow.js → rateChange.
+    // 0 = the trade pro had no rate then; null = saved before this was kept.
+    rateAtRequest:  { type: Number,  default: null },
     min_deposit:    { type: Number,  default: null }, // workersOffered × hourlyRate × totalHours (set on approval)
     order_sum:      { type: Number,  default: null }, // locked sum approved by contractor (actual_hours × rate × workers)
     stripeDepositIntentId: { type: String, default: null },
+    // Bookings only: reminder emails sent to the contractor while the booking
+    // waits for them (confirm the workers / pay the deposit) — utils/bookingFlow.js
+    reminderCount: { type: Number, default: 0 },
+    remindedAt:    { type: Date,   default: null },
     depositStatus: {
       type:    String,
       // 'expired' — the card hold lapsed (~7 days) before the work was approved

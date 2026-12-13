@@ -1,7 +1,17 @@
 import mongoose from 'mongoose';
 import bcrypt from 'bcrypt';
+import { wholeDollars } from '../utils/hourlyRate.js';
 
 const { Schema } = mongoose;
+
+// The hourly rate is an Int32 (whole dollars). Accounts saved before that can
+// still hold a rate with cents (45.5). Mongoose's own Int32 refuses such a
+// value: the account would load with NO rate and every save of it would fail
+// — approving a job, a booking, a profile edit. Read it as the nearest dollar
+// instead (scripts/migrateHourlyRateInt32.js rewrites the stored values the
+// same way). New rates are checked before they get here: acceptableHourlyRate.
+const strictInt32 = Schema.Types.Int32.cast();
+Schema.Types.Int32.cast((value) => strictInt32(wholeDollars(value)));
 
 // Optional work type a trade pro picks at registration or in their profile
 export const EMPLOYMENT_TYPES = ['self_employed', 'subcontractor'];
@@ -21,7 +31,9 @@ const tradeProSchema = new Schema(
     // How the pro works — optional, chosen at registration
     employmentType:  { type: String, enum: [...EMPLOYMENT_TYPES, null], default: null },
 
-    hourlyRate:   { type: Number, default: null }, // $/hr — optional
+    // $/hr in whole dollars. 0 = no rate set (the pro cannot be booked until
+    // they set one). Required at sign-up; see utils/hourlyRate.js.
+    hourlyRate:   { type: Schema.Types.Int32, default: 0 },
 
     photo:        { type: String, default: null }, // Cloudinary URL
     licenseDoc:   { type: String, default: null }, // Cloudinary URL

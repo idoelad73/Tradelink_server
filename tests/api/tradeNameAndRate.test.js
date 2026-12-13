@@ -13,7 +13,7 @@ import {
 /**
  * N21 — a rate like 0.001 was accepted (sign-up, Trade Info, admin edit); the
  *       booking deposit then rounded to $0.00. Saved rates are now $1–$1,000,
- *       dollars and cents.
+ *       in whole dollars (the rate is stored as Int32 — hourlyRateInt32.test.js).
  * N23 — the trade name was saved exactly as sent and used as a search pattern:
  *       "(" made find-jobs fail with a server error, ".*" listed the jobs of
  *       every trade. Names are now checked when saved AND matched literally.
@@ -38,10 +38,10 @@ const findJobs  = (pro) => request(app).get('/api/trade/find-jobs?distance=25&un
 // A value that could only have been stored before the check existed
 const storeRaw  = (pro, set) => TradePro.collection.updateOne({ _id: pro._id }, { $set: set });
 
-describe('N21 — hourly rate: $1 to $1,000, dollars and cents', () => {
+describe('N21 — hourly rate: $1 to $1,000, whole dollars', () => {
   it('the rule', () => {
-    for (const ok of [1, '1', 1.5, '62.50', 99.99, 1000]) expect(acceptableHourlyRate(ok), String(ok)).toBe(true);
-    for (const bad of [0.001, '0.001', 0.5, 0.99, 12.345, 1000.01, 0, -5, '', null, 'abc', NaN, Infinity]) {
+    for (const ok of [1, '1', 2, '62', 99, 1000]) expect(acceptableHourlyRate(ok), String(ok)).toBe(true);
+    for (const bad of [0.001, '0.001', 0.5, 0.99, 1.5, '62.50', 99.99, 12.345, 1000.01, 0, -5, '', null, 'abc', NaN, Infinity]) {
       expect(acceptableHourlyRate(bad), String(bad)).toBe(false);
     }
     // rates already stored are still usable for pricing
@@ -71,8 +71,9 @@ describe('N21 — hourly rate: $1 to $1,000, dollars and cents', () => {
     }
     expect((await TradePro.findById(pro._id).lean()).hourlyRate).toBe(50);
 
-    expect((await saveInfo(pro, { hourlyRate: '75.25' })).status).toBe(200);
-    expect((await TradePro.findById(pro._id).lean()).hourlyRate).toBe(75.25);
+    // whole dollars only since the rate became an Int32 (cents: hourlyRateInt32.test.js)
+    expect((await saveInfo(pro, { hourlyRate: '75' })).status).toBe(200);
+    expect((await TradePro.findById(pro._id).lean()).hourlyRate).toBe(75);
   });
 
   it('the admin edit follows the same rule', async () => {

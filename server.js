@@ -6,6 +6,7 @@ import app from './app.js';
 import { connectDB } from './config/db.js';
 import { setIO, roomFor } from './utils/realtime.js';
 import { registerChatSocket } from './utils/chatSocket.js';
+import { startBookingReminders } from './utils/bookingFlow.js';
 
 const PORT = process.env.PORT || 3000;
 
@@ -59,4 +60,11 @@ connectDB().then(() => {
   httpServer.listen(PORT, () => {
     console.log(`TradeLink server running on port ${PORT}`);
   });
+  // Reminder emails for bookings that wait for the contractor. Off unless
+  // BOOKING_REMINDERS=on — set it on the LIVE server only, so a developer's
+  // machine pointed at the live database never emails real customers.
+  if (process.env.BOOKING_REMINDERS === 'on') {
+    startBookingReminders();
+    console.log('Booking reminders: on');
+  }
 });

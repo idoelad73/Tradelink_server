@@ -267,7 +267,7 @@ router.patch('/admin/tradepros/:id', protect, adminOnly, async (req, res, next) 
           return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate can\'t be removed. Enter a number above $0.' });
         }
       } else if (!acceptableHourlyRate(hourlyRate)) {
-        return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate must be between $1 and $1,000 (dollars and cents).' });
+        return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate must be between $1 and $1,000, in whole dollars (no cents).' });
       } else {
         update.hourlyRate = Number(hourlyRate);
       }

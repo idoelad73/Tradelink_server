@@ -241,10 +241,10 @@ describe('admin Edit Trade User cannot remove or zero the hourly rate', () => {
     const admin = await createAdmin();
     const pro   = await createTradePro({ hourlyRate: 50 });
 
-    const res = await patchPro(admin, pro, { hourlyRate: '75.5' });
+    const res = await patchPro(admin, pro, { hourlyRate: '75' });   // whole dollars — the rate is an Int32
     expect(res.status).toBe(200);
-    expect(res.body.tradePro.hourlyRate).toBe(75.5);
-    expect(await rateOf(pro)).toBe(75.5);
+    expect(res.body.tradePro.hourlyRate).toBe(75);
+    expect(await rateOf(pro)).toBe(75);
   });
 
   it('an old account with no rate: its other fields can still be edited with the rate left empty', async () => {

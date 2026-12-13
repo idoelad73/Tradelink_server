@@ -14,7 +14,9 @@ import { uploadPhoto } from '../utils/cloudinary.js';
 import { geocodeAddress } from '../utils/geocode.js';
 import { getWorkersCommitted } from '../utils/workerSlots.js';
 import { isPastDate, clientToday } from '../utils/dateKeys.js';
-import { validHourlyRate, acceptableHourlyRate, isRateOutOfRange, RATE_RANGE_MESSAGE } from '../utils/hourlyRate.js';
+import { validHourlyRate, acceptableHourlyRate, isRateOutOfRange, RATE_RANGE_MESSAGE, NO_OWN_RATE_MESSAGE } from '../utils/hourlyRate.js';
+import { validJobHours } from '../utils/jobHours.js';
+import { bookingStep, depositAmount, notifyContractorNextStep, rateChange } from '../utils/bookingFlow.js';
 import { saveTradeProLocation, usesLiveGps, hasNoPosition, retryMissingPosition } from '../utils/tradeProLocation.js';
 import { owedDollars } from '../utils/orderPayout.js';
 import { exactCaseInsensitive } from '../utils/escapeRegex.js';
@@ -464,7 +466,7 @@ export async function updateSchedule(req, res, next) {
 // Returns availability requests + approvals sent TO this trade pro (not their own applications)
 export async function getMessages(req, res, next) {
   try {
-    const [messages, pro] = await Promise.all([
+    const [messages, pro, offers] = await Promise.all([
       Message.find({
         tradePro: req.userId,
         type: { $in: ['availability', 'approval'] },
@@ -475,7 +477,24 @@ export async function getMessages(req, res, next) {
         .sort({ createdAt: -1 })
         .lean(),
       TradePro.findById(req.userId).select('professionality hourlyRate').lean(),
+      // The bookings made when this trade pro said yes to a request — they
+      // carry what each one is waiting for (confirmation, deposit, nothing)
+      Message.find({ tradePro: req.userId, type: 'worker_offer' })
+        .select('contractor site requestedDate type status min_deposit depositStatus')
+        .sort({ createdAt: -1 })
+        .lean(),
     ]);
+
+    // What a request the trade pro already answered is waiting for now — so
+    // they are not left with "approved" and no idea what happens next.
+    const bookingKey = (m) => `${String(m.contractor?._id ?? m.contractor ?? '')}:${m.site ? String(m.site._id ?? m.site) : 'direct'}:${m.requestedDate || ''}`;
+    const offerByKey = new Map();
+    for (const o of offers) if (!offerByKey.has(bookingKey(o))) offerByKey.set(bookingKey(o), o);   // newest first
+    const nextStepOf = (m) => {
+      if (m.status !== 'approved') return null;
+      if (m.type === 'approval') return bookingStep(m);
+      return bookingStep(offerByKey.get(bookingKey(m)));
+    };
 
     // An availability request arrives BEFORE the contractor has confirmed
     // anyone, so the project's name/address stay hidden until they do — and
@@ -502,6 +521,7 @@ export async function getMessages(req, res, next) {
       messages: messages.map((m) => ({
         ...m,
         ...details(m),
+        nextStep: nextStepOf(m),
         ...(m.site && {
           site: siteForTrade(m.site, {
             booked:       booked.has(String(m.site._id)),
@@ -609,13 +629,31 @@ export async function approveMessage(req, res, next) {
   try {
     const workersOffered = Math.max(1, parseInt(req.body?.workersOffered) || 1);
 
-    const msg = await Message.findOne({ _id: req.params.id, tradePro: req.userId })
+    // Only a contractor's availability request can be approved here. Without
+    // the type, a trade pro could "approve" their own worker offer (skipping
+    // the contractor's confirmation, and asking for the deposit twice) or their
+    // own project application (the slot then showed as full).
+    const msg = await Message.findOne({ _id: req.params.id, tradePro: req.userId, type: 'availability', senderType: 'contractor' })
       .populate('site',       'name address tradesNeeded')
-      .populate('contractor', 'companyName');
+      .populate('contractor', 'companyName email');
     if (!msg) return res.status(404).json({ message: 'Message not found' });
     if (msg.status === 'approved') return res.json({ message: 'Already approved' });
+    if (msg.status !== 'pending') {
+      return res.status(409).json({ code: 'request_closed', message: 'This request is no longer open.' });
+    }
 
-    const pro = await TradePro.findById(req.userId).select('professionality');
+    const pro = await TradePro.findById(req.userId).select('professionality hourlyRate fullName');
+
+    // No hourly rate → the deposit (workers × rate × hours) can never be
+    // calculated. Saying yes anyway led to a dead end: the contractor could not
+    // confirm the booking, was never asked for a deposit, and the trade pro —
+    // the only one who can fix it — was never told. Stop here and say so.
+    if (!validHourlyRate(pro?.hourlyRate)) {
+      return res.status(409).json({ code: 'no_hourly_rate', message: NO_OWN_RATE_MESSAGE });
+    }
+
+    // How many workers the contractor asked for (before the trade pro's answer replaces it)
+    const workersRequested = msg.workersOffered ?? 1;
 
     // Find the relevant trade slot for context
     const tradeName = msg.tradeName || pro?.professionality || '';
@@ -625,14 +663,24 @@ export async function approveMessage(req, res, next) {
 
     const totalHours = tradeSlot?.totalHours ?? null;
 
-    // Mark availability message as approved + save workers chosen by trade pro
-    msg.status         = 'approved';
-    msg.workersOffered = workersOffered;
-    // Keep the trade name on the request too, so it always pairs up with the
-    // worker offer created below (older requests were saved without one).
-    if (!msg.tradeName && tradeName) msg.tradeName = tradeName;
-    await msg.save();
+    // Mark the request as approved + save the workers chosen by the trade pro
+    // — in ONE step that only succeeds while it is still pending. Two approvals
+    // arriving together (two tabs, a retry) used to both read "pending", and
+    // each made its own booking, calendar entry, email and deposit.
+    const claimed = await Message.findOneAndUpdate(
+      { _id: msg._id, tradePro: req.userId, type: 'availability', status: 'pending' },
+      { $set: {
+        status: 'approved',
+        workersOffered,
+        // Keep the trade name on the request too, so it always pairs up with the
+        // worker offer created below (older requests were saved without one).
+        ...(!msg.tradeName && tradeName ? { tradeName } : {}),
+      } },
+      { new: true },
+    );
+    if (!claimed) return res.json({ message: 'Already approved' });   // the other approval took it
 
+    let offer;   // the booking created below — what the contractor acts on next
     if (msg.site) {
       // Site-linked flow — push booking and notify contractor
       await TradePro.findByIdAndUpdate(req.userId, {
@@ -650,13 +698,14 @@ export async function approveMessage(req, res, next) {
           workers_no:   workersOffered,
         }},
       });
-      await Message.create({
+      offer = await Message.create({
         tradePro:      req.userId,
         site:          msg.site._id,
         contractor:    msg.contractor,
         requestedDate: msg.requestedDate,
         tradeName:     tradeName,
         workersOffered,
+        rateAtRequest: msg.rateAtRequest ?? null,
         status:        'pending',
         type:          'worker_offer',
         senderType:    'trade',
@@ -677,7 +726,20 @@ export async function approveMessage(req, res, next) {
           workers_no:   workersOffered,
         }},
       });
-      await Message.create({
+      // Quick Search request: the contractor already said how many workers and
+      // how many hours. When the trade pro agrees to exactly that, there is
+      // nothing left to confirm — the booking is confirmed here and the
+      // contractor is asked for the deposit at once. (It used to wait for a
+      // second "Approve workers" click in Job Applications, which is where an
+      // approved booking got stuck.) A different number of workers still goes
+      // to the contractor to confirm — and so does a different PRICE: when the
+      // trade pro's hourly rate is no longer the one the contractor saw when
+      // they asked, the contractor confirms the new rate first. (A request
+      // from before the rate was kept has nothing to compare with, so it is
+      // confirmed by the contractor too.)
+      const sameRate = msg.rateAtRequest != null && Number(msg.rateAtRequest) === Number(pro.hourlyRate);
+      const agreed   = workersOffered === workersRequested && validJobHours(msg.totalHours) && sameRate;
+      offer = await Message.create({
         tradePro:      req.userId,
         site:          null,
         contractor:    msg.contractor,
@@ -685,14 +747,23 @@ export async function approveMessage(req, res, next) {
         tradeName:     tradeName,
         workersOffered,
         totalHours:    msg.totalHours ?? null,
-        status:        'pending',
+        rateAtRequest: msg.rateAtRequest ?? null,
+        status:        agreed ? 'approved' : 'pending',
+        min_deposit:   agreed ? depositAmount({ workers: workersOffered, rate: pro.hourlyRate, hours: msg.totalHours }) : null,
         type:          'worker_offer',
         senderType:    'trade',
       });
-      console.log(`[approveMessage] direct-search worker_offer created — ${pro?.professionality} offering ${workersOffered} workers on ${msg.requestedDate}`);
+      console.log(`[approveMessage] direct-search worker_offer created (${offer.status}) — ${pro?.professionality} offering ${workersOffered} workers on ${msg.requestedDate}`);
     }
 
-    res.json({ ok: true });
+    // Tell the contractor what happens next (pay the deposit / confirm the
+    // workers). An email that fails must not undo the booking.
+    await notifyContractorNextStep(offer, {
+      contractor: msg.contractor, tradePro: pro, siteName: msg.site?.name ?? null,
+    });
+
+    // rateChanged: the booking waits for the contractor because of the new rate
+    res.json({ ok: true, nextStep: bookingStep(offer), rateChanged: !!rateChange(offer, pro.hourlyRate) });
   } catch (err) {
     next(err);
   }
@@ -894,6 +965,12 @@ export async function findJobs(req, res, next) {
       }
       return true;
     });
+
+    // The hourly "any new job for my last search?" check (client: SearchWatcher)
+    // only needs to know WHICH jobs match now — not their details.
+    if (req.query.watch) {
+      return res.json({ ids: filtered.map((s) => String(s._id)), total: filtered.length });
+    }
 
     // Attach deposit status per site+trade from payment messages
     const filteredSiteIds = filtered.map(s => s._id);

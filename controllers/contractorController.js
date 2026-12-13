@@ -71,6 +71,7 @@ import { contractorApprovalPendingEmail, tradePayoutBlockedEmail } from '../emai
 import { contractorDepositHeldEmail, tradeDepositHeldEmail } from '../email_templates/depositHeld.js';
 import { verifyCanReceiveTransfers } from '../utils/payoutReadiness.js';
 import { validHourlyRate, NO_RATE_MESSAGE } from '../utils/hourlyRate.js';
+import { bookingStep, rateChange } from '../utils/bookingFlow.js';
 import { validJobHours, findTradeWithoutHours, HOURS_REQUIRED_MESSAGE, NO_HOURS_MESSAGE } from '../utils/jobHours.js';
 import { verifyOveragePayment, inspectStoredOveragePayment, releaseOveragePayment, OVERAGE_NOT_VERIFIED_MESSAGE } from '../utils/overagePayment.js';
 import { logStripeError } from '../utils/stripeErrors.js';
@@ -512,20 +513,36 @@ export async function askAvailability(req, res, next) {
     // ── Check worker slots before doing anything else ─────────────────────
     // workers_no is a fixed total set by the contractor — remaining capacity
     // is computed live from already-approved messages for this site+trade.
-    if (siteId && tradeName) {
-      const site = await Site.findById(siteId).select('tradesNeeded').lean();
-      const tradeEntry    = site?.tradesNeeded?.find((t) => t.name === tradeName);
-      const workersNeeded = tradeEntry?.workers_no ?? null;
+    if (siteId) {
+      // A project request is only for one of THIS contractor's own projects,
+      // and only for a trade the project still lists. A results page kept open
+      // (or a saved search run again days later) could still send a request
+      // for a trade that was removed from the project meanwhile: it was saved
+      // as a booking request with no slot, no hours and no limit on workers.
+      const site = await Site.findOne({ _id: siteId, contractor: req.userId }).select('tradesNeeded').lean();
+      if (!site) {
+        return res.status(404).json({ code: 'project_not_found', message: 'This project was not found. It may have been deleted.' });
+      }
+      if (tradeName) {
+        const tradeEntry = site.tradesNeeded?.find((t) => t.name?.toLowerCase() === String(tradeName).toLowerCase());
+        if (!tradeEntry) {
+          return res.status(409).json({
+            code:    'trade_not_on_project',
+            message: `This project no longer lists ${tradeName}. Add the trade to the project again, or use Quick Search.`,
+          });
+        }
+        const workersNeeded = tradeEntry.workers_no ?? null;
 
-      if (workersNeeded != null) {
-        const alreadyApproved = await getWorkersCommitted(siteId, tradeName);
-        if (alreadyApproved >= workersNeeded) {
-          return res.status(409).json({ slotsFull: true, message: 'All worker slots are filled for this trade and date.' });
+        if (workersNeeded != null) {
+          const alreadyApproved = await getWorkersCommitted(siteId, tradeName);
+          if (alreadyApproved >= workersNeeded) {
+            return res.status(409).json({ slotsFull: true, message: 'All worker slots are filled for this trade and date.' });
+          }
         }
       }
     }
 
-    const pro = await TradePro.findById(req.params.tradeId).select('fullName email professionality photo');
+    const pro = await TradePro.findById(req.params.tradeId).select('fullName email professionality photo hourlyRate');
     if (!pro) return res.status(404).json({ message: 'Trade professional not found' });
 
     // Duplicate check — same contractor + trade pro + site + date
@@ -564,6 +581,10 @@ export async function askAvailability(req, res, next) {
       tradeName,
       workersOffered,
       totalHours,
+      // The rate the contractor is asking at (0 = the trade pro has none yet).
+      // If the trade pro's rate is a different one when they say yes, the
+      // contractor confirms it first.
+      rateAtRequest:  validHourlyRate(pro.hourlyRate) ? pro.hourlyRate : 0,
       status:         'pending',
       type:           'availability',
       senderType:     'contractor',
@@ -675,7 +696,7 @@ export async function requestWorkPlanDate(req, res, next) {
     if (!tradeEntry?.tradeProId) return res.status(400).json({ message: 'No trade pro assigned to this trade' });
 
     const pro = await TradePro.findById(tradeEntry.tradeProId)
-      .select('fullName email professionality photo busyDays bookings')
+      .select('fullName email professionality photo busyDays bookings hourlyRate')
       .lean();
     if (!pro) return res.status(404).json({ message: 'Trade professional not found' });
 
@@ -706,6 +727,7 @@ export async function requestWorkPlanDate(req, res, next) {
       // request and the worker offer that follows it are the same job, and
       // showed the day twice (one "pending", one "booked").
       tradeName:     tradeEntry.name,
+      rateAtRequest: validHourlyRate(pro.hourlyRate) ? pro.hourlyRate : 0,
       status:        'pending',
       type:          'availability',
       senderType:    'contractor',
@@ -816,7 +838,14 @@ export async function getApplications(req, res, next) {
       .sort({ createdAt: -1 })
       .lean();
 
-    res.json({ applications: marked, reschedules, sentRequests: [], workerOffers });
+    // nextStep: what each booking is waiting for — 'confirm' (the contractor's
+    // confirmation), 'deposit' (confirmed, deposit not paid), 'booked'
+    res.json({
+      applications: marked, reschedules, sentRequests: [],
+      // rateChange: { from, to } when the trade pro's rate is not the one this
+      // contractor saw when they asked — confirming the offer accepts it
+      workerOffers: workerOffers.map((o) => ({ ...o, nextStep: bookingStep(o), rateChange: rateChange(o, o.tradePro?.hourlyRate) })),
+    });
   } catch (err) {
     next(err);
   }
@@ -1714,6 +1743,9 @@ export async function findTrades(req, res, next) {
       // 3. Keep only trades within the requested radius
       { $match: { distance: { $lte: meters } } },
     ];
+    // The rate and grade filters of this search — also applied when looking
+    // for the nearest pro outside the radius (below)
+    const filterFrom = pipeline.length;
 
     // Optional rate ceiling — include pros with no rate set
     if (maxRate) {
@@ -1741,6 +1773,8 @@ export async function findTrades(req, res, next) {
         },
       });
     }
+
+    const searchFilters = pipeline.slice(filterFrom);
 
     // No hard filter on the project's requiredDate: pros busy or booked that day
     // are still listed (sorted after available ones) so the contractor can pick
@@ -1802,11 +1836,35 @@ export async function findTrades(req, res, next) {
     }
     console.log('');
 
+    // The hourly "anyone new for my last search?" check (client: SearchWatcher)
+    // only needs to know WHO matches now — not their profiles.
+    if (req.query.watch) {
+      return res.json({ ids: results.map((p) => String(p._id)), total: results.length });
+    }
+
+    // Nobody in the radius: how far is the nearest pro who fits the same
+    // filters? The page then offers "The nearest … is X mi away — widen your
+    // search?" instead of a dead end. Only the distance is sent, never who.
+    let nearest = null;
+    if (results.length === 0) {
+      const [closest] = await TradePro.aggregate([
+        // Pros whose address was never found sit at the placeholder [0, 0]
+        { $match: { professionality: trade, 'location.coordinates': { $ne: [0, 0] } } },
+        { $addFields: { distance: haversineExpr } },
+        { $match: { distance: { $gt: meters } } },
+        ...searchFilters,
+        { $sort: { distance: 1 } },
+        { $limit: 1 },
+        { $project: { distance: 1 } },
+      ]);
+      if (closest) nearest = { distanceMeters: Math.round(closest.distance) };
+    }
+
     // Strip location from response (internal use only)
     const sanitised = results.map(({ location: _loc, ...rest }) => rest);
     // Sort by avgGrade descending — 5-star pros appear first
     sanitised.sort((a, b) => (b.avgGrade ?? 0) - (a.avgGrade ?? 0));
-    res.json({ results: sanitised, total: sanitised.length, requiredDate });
+    res.json({ results: sanitised, total: sanitised.length, requiredDate, nearest });
   } catch (err) {
     next(err);
   }

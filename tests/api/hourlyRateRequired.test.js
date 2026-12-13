@@ -50,9 +50,9 @@ describe('Registration — hourly rate is required', () => {
   });
 
   it('stores a valid rate as a number', async () => {
-    const { res, email } = await register({ hourlyRate: '62.5' });
+    const { res, email } = await register({ hourlyRate: '62' });   // whole dollars — the rate is an Int32
     expect(res.status).toBe(201);
-    expect((await TradePro.findOne({ email }).lean()).hourlyRate).toBe(62.5);
+    expect((await TradePro.findOne({ email }).lean()).hourlyRate).toBe(62);
   });
 });
 
