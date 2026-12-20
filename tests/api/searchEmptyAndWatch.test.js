@@ -157,14 +157,14 @@ describe('find-jobs?watch=1 — the trade pro\'s hourly check (item 6)', () => {
     const res = await findJobs(pro, { distance: 10, watch: 1 });
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ ids: [String(site._id)], total: 1 });
+    expect(res.body).toEqual({ ids: [String(site._id)], jobIds: [`${site._id}:Painter`], total: 1 });
     expect(JSON.stringify(res.body)).not.toMatch(/Hidden Tower|Secret Builders/);
   });
 
   it('a job posted later shows up in the next check; a job outside the radius or for another trade does not', async () => {
     const contractor = await createContractor();
     const pro = await createTradePro({ location: SITE_AT });
-    expect((await findJobs(pro, { distance: 10, watch: 1 })).body).toEqual({ ids: [], total: 0 });
+    expect((await findJobs(pro, { distance: 10, watch: 1 })).body).toEqual({ ids: [], jobIds: [], total: 0 });
 
     await createSite(contractor, { location: FAR,  tradesNeeded: [painterSlot] });
     await createSite(contractor, { location: NEAR, tradesNeeded: [{ ...painterSlot, name: 'Plumber' }] });

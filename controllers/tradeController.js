@@ -1096,7 +1096,10 @@ export async function findJobs(req, res, next) {
     // only needs to know WHICH jobs match now — not their details.
     if (req.query.watch) {
       const ids = [...new Set(jobs.map((j) => String(j.site._id)))];
-      return res.json({ ids, total: ids.length });
+      // One per job (project + trade) — what the results page shows as cards.
+      // `ids` (projects) stays for an app that has not been reloaded yet.
+      const jobIds = [...new Set(jobs.map((j) => `${j.site._id}:${j.slot.name}`))];
+      return res.json({ ids, jobIds, total: ids.length });
     }
     const filtered = [...new Map(jobs.map((j) => [String(j.site._id), j.site])).values()];
 

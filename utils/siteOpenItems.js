@@ -1,4 +1,4 @@
-import { tradesLabel } from './tradeList.js';
+import { tradesLabel, tradeNames } from './tradeList.js';
 import stripe from './stripe.js';
 import Message from '../models/Message.js';
 import TradePro from '../models/TradePro.js';
@@ -101,12 +101,25 @@ export async function getSiteOpenItems(site) {
       .lean(),
     WorkHoursOrder.find({ site_id: siteId, status: 'approved', paymentStatus: { $ne: 'paid' } })
       .populate('trade_id', 'fullName professionality trades hourlyRate')
-      .select('date order_sum paymentStatus trade_id')
+      .select('date order_sum paymentStatus trade_id trade_professionality')
       .lean(),
   ]);
 
   const items = [];
-  const who = (tp, fallback) => tp?.fullName ? `${tp.fullName}${tradesLabel(tp) ? ` (${tradesLabel(tp)})` : ''}` : (fallback || 'Trade professional');
+  // "Pat (Painter)" — the trade of THE JOB. A pro who offers several trades
+  // used to be listed with all of them ("Pat (Painter, Plumber)") on every line.
+  const who = (tp, trade) => {
+    const label = trade || tradesLabel(tp);
+    return tp?.fullName ? `${tp.fullName}${label ? ` (${label})` : ''}` : (trade || 'Trade professional');
+  };
+  const lc = (s) => String(s ?? '').trim().toLowerCase();
+  // The trade of a booking saved without one: the slot this pro fills on the project
+  const slotOf = (pro) => {
+    const mine = (site.tradesNeeded ?? []).filter((t) => t.tradeProId && String(t.tradeProId) === String(pro._id));
+    return mine.length === 1 ? mine[0].name : null;
+  };
+  // Trades that have a booking in the list (a trade unknown → every trade of that pro)
+  const bookedTradeNames = new Set();
 
   // Bookings on trade pros' schedules
   for (const pro of bookedPros) {
@@ -116,10 +129,12 @@ export async function getSiteOpenItems(site) {
       // (it becomes 'booked' on acceptance). Calling that "booked" overstated
       // what the contractor is about to cancel.
       const pending = b.status === 'order';
+      const trade   = b.tradeName || slotOf(pro);
+      for (const n of (trade ? [trade] : tradeNames(pro))) bookedTradeNames.add(lc(n));
       items.push({
         kind:       'booking',
         pending,
-        label:      pending ? `${who(pro)} applied — not confirmed yet` : `${who(pro)} is booked`,
+        label:      pending ? `${who(pro, trade)} applied — not confirmed yet` : `${who(pro, trade)} is booked`,
         detail:     dates.join(', '),
         tradeProId: String(pro._id),
         dates,
@@ -130,7 +145,10 @@ export async function getSiteOpenItems(site) {
 
   // Assigned slots with no booking found (e.g. older data)
   for (const t of (site.tradesNeeded ?? []).filter((x) => x.assigned)) {
-    if (!items.some((i) => i.kind === 'booking' && i.label.includes(`(${t.name})`))) {
+    // (This used to look for "(Painter)" in the booking's text — never found
+    // once a pro was listed as "(Painter, Plumber)", so a booked job was
+    // listed a second time as "Painter slot is filled".)
+    if (!bookedTradeNames.has(lc(t.name))) {
       items.push({ kind: 'assigned', label: `${t.name} slot is filled`, detail: t.requiredDate || '', blocking: false });
     }
   }
@@ -208,7 +226,7 @@ export async function getSiteOpenItems(site) {
   for (const o of unpaidOrders) {
     items.push({
       kind:     'unpaid_order',
-      label:    `${who(o.trade_id)} — approved work not yet paid`,
+      label:    `${who(o.trade_id, o.trade_professionality)} — approved work not yet paid`,
       detail:   [o.date, o.order_sum != null ? `$${o.order_sum}` : ''].filter(Boolean).join(' · '),
       blocking: true,
     });

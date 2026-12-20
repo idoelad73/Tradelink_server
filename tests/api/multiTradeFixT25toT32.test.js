@@ -191,6 +191,23 @@ describe('T28 — the email approval link approves the request of its own trade'
     expect(await status(painter)).toBe('pending');
     expect(await status(hours)).toBe('pending');
   });
+
+  it('an hours request of the SAME trade and day is not approved by the link', async () => {
+    const c    = await createContractor();
+    const pro  = await twoTrades();
+    const site = await createSite(c, { tradesNeeded: [{ name: 'Electrician' }] });
+    // only an hours request is waiting that day — no availability request
+    const hours = await Message.create({
+      tradePro: pro._id, contractor: c._id, site: site._id, type: 'payment', status: 'pending', senderType: 'trade', requestedDate: DAY,
+      tradeName: 'Electrician', text: JSON.stringify({ actual_hours: 1, hourly_rate: 20, order_sum: 20 }),
+    });
+    const token = jwt.sign({
+      tradeId: String(pro._id), date: DAY, siteName: site.name, siteAddress: site.address,
+      siteId: String(site._id), tradeName: 'Electrician', workersOffered: 1,
+    }, process.env.JWT_SECRET);
+    await request(app).get('/api/trade/approve-booking').query({ token });
+    expect((await Message.findById(hours._id).lean()).status).toBe('pending');
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
