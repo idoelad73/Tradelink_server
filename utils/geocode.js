@@ -19,6 +19,34 @@ async function tryQuery(query) {
   return null;
 }
 
+/**
+ * Like geocodeAddress, but says HOW the answer was reached:
+ *   { coords, approximate, unavailable }
+ *   coords       { lat, lng } or null
+ *   approximate  true = the street was not found, a broader part of the address
+ *                (the city, the country) was used instead
+ *   unavailable  true = the location service could not be reached at all — the
+ *                address may be perfectly fine
+ * (geocodeAddress swallows both cases into "null" or into a city centre.)
+ */
+export async function locateAddress(address) {
+  const parts = String(address ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const attempts = [...new Set(parts.map((_, i) => parts.slice(i).join(', ')))];
+  let failures = 0;
+  for (let i = 0; i < attempts.length; i++) {
+    let found = null;
+    try {
+      const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(attempts[i])}&format=json&limit=1`;
+      const res = await fetch(url, { headers: { 'User-Agent': 'TradeLink/1.0 contact@tradelink.app' } });
+      if (!res.ok) throw new Error(`geocoder answered ${res.status}`);
+      const data = await res.json();
+      if (Array.isArray(data) && data.length) found = { lat: parseFloat(data[0].lat), lng: parseFloat(data[0].lon) };
+    } catch { failures++; }
+    if (found) return { coords: found, approximate: i > 0, unavailable: false };
+  }
+  return { coords: null, approximate: false, unavailable: attempts.length > 0 && failures === attempts.length };
+}
+
 export async function geocodeAddress(address) {
   // Split "1 hsahlom st, tel aviv, israel" → ["1 hsahlom st", "tel aviv", "israel"]
   const parts = address.split(',').map((s) => s.trim()).filter(Boolean);

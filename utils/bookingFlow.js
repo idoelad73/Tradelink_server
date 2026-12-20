@@ -1,3 +1,4 @@
+import { rateFor } from './tradeList.js';
 import Message from '../models/Message.js';
 import { BOOKING_TYPES, DEPOSIT_HELD } from './depositLedger.js';
 import { deliverMail } from './safeMail.js';
@@ -65,7 +66,7 @@ export const displayDay = (key) => {
  * Emails the contractor the next step of this booking (confirm the workers, or
  * pay the deposit). Never throws — a failed email must not undo the booking.
  * @param booking     the worker_offer / approval message
- * @param people      { contractor: { companyName, email }, tradePro: { fullName, hourlyRate }, siteName? }
+ * @param people      { contractor: { companyName, email }, tradePro: { fullName, trades }, siteName? }
  */
 export async function notifyContractorNextStep(booking, { contractor, tradePro, siteName = null, reminder = false }) {
   const step = bookingStep(booking);
@@ -90,7 +91,8 @@ export async function notifyContractorNextStep(booking, { contractor, tradePro, 
       stage: reminder ? 'booking_confirm_reminder' : 'booking_confirm_workers',
       build: () => contractorConfirmWorkersEmail({
         ...common,
-        rateChange: rateChange(booking, tradePro?.hourlyRate),
+        // the pro's rate for THIS booking's trade
+        rateChange: rateChange(booking, rateFor(tradePro, booking?.tradeName)),
         link:       `${clientUrl()}/dashboard/contractor/applications`,
       }),
     });
@@ -125,7 +127,7 @@ export async function sendBookingReminders({ now = new Date() } = {}) {
     ],
   })
     .populate('contractor', 'companyName email')
-    .populate('tradePro',   'fullName hourlyRate')
+    .populate('tradePro',   'fullName hourlyRate trades professionality')
     .populate('site',       'name')
     .limit(200)
     .lean();

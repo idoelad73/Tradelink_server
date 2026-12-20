@@ -91,11 +91,14 @@ const messageSchema = new Schema(
 
 messageSchema.index({ tradePro: 1, contractor: 1, createdAt: 1 });
 
-// Unique: one application per trade pro per site
-messageSchema.index(
-  { tradePro: 1, site: 1, type: 1 },
-  { unique: true, partialFilterExpression: { type: 'application' } }
-);
+// Unique: one application per trade pro per site AND trade — a pro who offers
+// two trades can apply for both of a project's trades. (It used to be one per
+// site: the second trade was refused as "already applied". The old index is
+// removed from an existing database by scripts/applicationIndexPerTrade.js.)
+export const OLD_APPLICATION_INDEX_KEY = { tradePro: 1, site: 1, type: 1 };
+export const APPLICATION_INDEX_KEY     = { tradePro: 1, site: 1, tradeName: 1, type: 1 };
+export const APPLICATION_INDEX_OPTIONS = { unique: true, partialFilterExpression: { type: 'application' } };
+messageSchema.index(APPLICATION_INDEX_KEY, APPLICATION_INDEX_OPTIONS);
 
 // Unique: one rate explanation per site + trade slot
 messageSchema.index(

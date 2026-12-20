@@ -21,7 +21,7 @@ describe('Trade registration — required and optional fields', () => {
   it('registers with only the required fields — no street, city or state', async () => {
     const { res, email } = await register();
     expect(res.status).toBe(201);
-    expect(await TradePro.findOne({ email }).lean()).toMatchObject({ address: '', city: '', state: '', zip: '10001', employmentType: 'self_employed', hourlyRate: 50 });
+    expect(await TradePro.findOne({ email }).lean()).toMatchObject({ address: '', city: '', state: '', zip: '10001', employmentType: 'self_employed', trades: [{ name: 'Painter', hourlyRate: 50 }] });
   });
 
   it('keeps street, city and state when given', async () => {

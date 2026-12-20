@@ -39,8 +39,10 @@ export const wholeDollars = (value) =>
   (typeof value === 'number' && Number.isFinite(value) && !Number.isInteger(value)) ? Math.floor(value + 0.5) : value;
 
 // ── One-time data fix (scripts/migrateHourlyRateInt32.js) ────────────────────
-// Trade pros whose stored rate is not an Int32: no rate, a Double, or cents
-export const NOT_INT32_RATE = { hourlyRate: { $not: { $type: 'int' } } };
+// Trade pros (still on the OLD single rate — see utils/tradeList.js) whose
+// stored rate is not an Int32: no rate, a Double, or cents. Pros with a list
+// of trades are left alone: their rates live in `trades`.
+export const NOT_INT32_RATE = { hourlyRate: { $not: { $type: 'int' } }, 'trades.0': { $exists: false } };
 // → Int32, by the same rule as wholeDollars(); no rate / not a number → 0
 export const HOURLY_RATE_TO_INT32 = [{
   $set: {

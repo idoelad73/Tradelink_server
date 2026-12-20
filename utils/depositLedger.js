@@ -74,10 +74,17 @@ export function splitDepositCents(totalCents, weights) {
  *                              under another trade pro
  *   null                       no deposit
  */
-export async function findDepositFor({ tradeId, siteId, contractorId, date }) {
-  const own = await Message.find({
+export async function findDepositFor({ tradeId, siteId, contractorId, date, tradeName = null }) {
+  let own = await Message.find({
     tradePro: tradeId, site: siteId ?? null, contractor: contractorId, type: 'payment', status: 'deposited',
   }).sort({ createdAt: -1 }).lean();
+  // A pro with several trades can have two jobs — two deposits — with this
+  // contractor: only the deposit of THIS job's trade (or one saved without a trade)
+  // — never the deposit of their other job. (When this job had no deposit of
+  // its own it used to take the other trade's: that job then had to be
+  // charged in full again.)
+  const otherTrade = (m) => !!tradeName && !!m?.tradeName && String(m.tradeName).toLowerCase() !== String(tradeName).toLowerCase();
+  if (tradeName) own = own.filter((m) => !otherTrade(m));
 
   if (own.length) {
     const live = own.filter((m) => !['expired', 'released'].includes(m.depositStatus));
@@ -86,15 +93,20 @@ export async function findDepositFor({ tradeId, siteId, contractorId, date }) {
   }
 
   if (siteId) {
-    const booking = await Message.findOne({
+    const bookings = await Message.find({
       tradePro: tradeId, site: siteId, contractor: contractorId,
       type: { $in: BOOKING_TYPES }, stripeDepositIntentId: { $ne: null },
     }).sort({ createdAt: -1 }).lean();
+    // this job's booking (the pro may hold two there, one per trade)
+    const booking = bookings.find((b) => !otherTrade(b));
     if (booking) {
-      const record = await Message.findOne({
+      const records = await Message.find({
         site: siteId, contractor: contractorId, type: 'payment', status: 'deposited',
         stripeDepositIntentId: booking.stripeDepositIntentId,
       }).lean();
+      // the project's single record kept under ANOTHER trade pro (older data)
+      // — not this pro's own record for their other trade
+      const record = records.find((r) => !(String(r.tradePro) === String(tradeId) && otherTrade(r)));
       if (record) return { record, shared: true };
     }
   }

@@ -24,7 +24,7 @@ import { createContractor, createTradePro, createSite, asContractor } from '../h
 const fakeSocket = (user, overrides = {}) => {
   const handlers = {}; const emitted = []; const joined = []; const left = [];
   return {
-    userId: String(user._id), userType: user.professionality ? 'trade' : 'contractor',
+    userId: String(user._id), userType: (user.trades?.length || user.professionality) ? 'trade' : 'contractor',
     on: (ev, fn) => { handlers[ev] = fn; },
     emit: (ev, data) => emitted.push({ ev, data }),
     join: (room) => joined.push(room),

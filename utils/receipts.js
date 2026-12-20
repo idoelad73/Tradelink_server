@@ -1,3 +1,16 @@
+import { primaryTrade } from './tradeList.js';
+import { tradeOfUntagged } from './bookedTrade.js';
+import TradeProModel from '../models/TradePro.js';
+
+/** The trade of an order that carries none (see utils/bookedTrade.js) — or null. */
+async function tradeOfOldOrder(order, tradePro, { siteId, contractorId }) {
+  try {
+    if (!tradePro?._id || !order?.date) return null;
+    const pro = await TradeProModel.findById(tradePro._id).select('trades professionality hourlyRate bookings').lean();
+    if (!pro) return null;
+    return await tradeOfUntagged(pro, { siteId, contractorId, date: order.date, rate: order.hourly_rate ?? null });
+  } catch { return null; }   // a receipt is never held up by this
+}
 import Counter from '../models/Counter.js';
 import Receipt from '../models/Receipt.js';
 import WorkHoursOrder from '../models/WorkHoursOrder.js';
@@ -111,7 +124,13 @@ export async function issueOrderReceipts({
   }
 
   const tradeName       = tradePro?.fullName        ?? 'Trade Pro';
-  const tradeProfession = tradePro?.professionality ?? '—';
+  // The trade this job was for (a pro may offer several)
+  // An order saved before orders recorded their trade: worked out from the
+  // bookings of that day and the rate it was paid at (it used to be the pro's
+  // MAIN trade, also for a job in their other one).
+  const tradeProfession = order.trade_professionality
+    || await tradeOfOldOrder(order, tradePro, { siteId: siteId ?? site?._id ?? null, contractorId: contractor?._id ?? null })
+    || primaryTrade(tradePro)?.name || '—';
   // A Quick Search job has no project. The receipt used to carry "—" for the
   // project and the address, so the emails were titled "Payment Receipt — — —".
   const siteName        = site?.name    || DIRECT_BOOKING_LABEL;
@@ -122,6 +141,8 @@ export async function issueOrderReceipts({
   const receiptFields = {
     contractorName: contractor?.companyName ?? '—',
     tradeName,
+    // which of the pro's trades the job was for — on the PDF and in the subject
+    tradeProfession: tradeProfession === '—' ? null : tradeProfession,
     siteName,
     displayDate,
     actualHours: order.actual_hours,
@@ -201,7 +222,7 @@ export async function issueReceiptsForPaidOrder(orderId) {
   try {
     const order = await WorkHoursOrder.findById(orderId)
       .populate('contractor_id', 'companyName email')
-      .populate('trade_id',      'fullName professionality email')
+      .populate('trade_id',      'fullName professionality email trades hourlyRate')
       .populate('site_id',       'name address')
       .lean();
     if (!order || order.paymentStatus !== 'paid') return { skipped: true };

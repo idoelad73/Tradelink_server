@@ -1,3 +1,4 @@
+import { tradesLabel } from './tradeList.js';
 import stripe from './stripe.js';
 import Message from '../models/Message.js';
 import TradePro from '../models/TradePro.js';
@@ -93,19 +94,19 @@ function depositsByIntent(msgs) {
 export async function getSiteOpenItems(site) {
   const siteId = site._id;
   const [bookedPros, msgs, unpaidOrders] = await Promise.all([
-    TradePro.find({ 'bookings.siteId': siteId }).select('fullName professionality bookings').lean(),
+    TradePro.find({ 'bookings.siteId': siteId }).select('fullName professionality bookings trades hourlyRate').lean(),
     Message.find({ site: siteId })
-      .populate('tradePro', 'fullName professionality')
+      .populate('tradePro', 'fullName professionality trades hourlyRate')
       .select('type status tradeName requestedDate workersOffered min_deposit depositStatus stripeDepositIntentId tradePro')
       .lean(),
     WorkHoursOrder.find({ site_id: siteId, status: 'approved', paymentStatus: { $ne: 'paid' } })
-      .populate('trade_id', 'fullName professionality')
+      .populate('trade_id', 'fullName professionality trades hourlyRate')
       .select('date order_sum paymentStatus trade_id')
       .lean(),
   ]);
 
   const items = [];
-  const who = (tp, fallback) => tp?.fullName ? `${tp.fullName}${tp.professionality ? ` (${tp.professionality})` : ''}` : (fallback || 'Trade professional');
+  const who = (tp, fallback) => tp?.fullName ? `${tp.fullName}${tradesLabel(tp) ? ` (${tradesLabel(tp)})` : ''}` : (fallback || 'Trade professional');
 
   // Bookings on trade pros' schedules
   for (const pro of bookedPros) {

@@ -10,6 +10,8 @@ import { siteLocationLabel, resolveSiteLocation } from '../utils/siteLocation.js
 import { commissionReport } from '../utils/commissionReport.js';
 import { mergeAdminTrades } from '../utils/adminSiteTrades.js';
 import { validHourlyRate, acceptableHourlyRate } from '../utils/hourlyRate.js';
+import { proTrades, parseTradeList, withTrades, primaryTrade, tradesLabel } from '../utils/tradeList.js';
+import { openWorkInTrades, tradesTakenOff, tradeInUseError } from '../utils/workLogJob.js';
 import { cleanTradeName, TRADE_NAME_MESSAGE } from '../utils/tradeName.js';
 
 import authRoutes       from './auth.js';
@@ -46,8 +48,15 @@ router.get('/address/autocomplete', async (req, res) => {
 // Public — returns all distinct trade types (professionality values) from trade_pros
 router.get('/trade-types', async (_req, res, next) => {
   try {
-    const types = await TradePro.distinct('professionality');
-    res.json({ types: types.filter(Boolean).sort() });
+    // Every trade any pro offers (a pro may offer several)
+    const rows = await TradePro.aggregate([
+      { $project: { names: { $cond: [
+          { $gt: [{ $size: { $ifNull: ['$trades', []] } }, 0] }, '$trades.name', ['$professionality'],
+        ] } } },
+        { $unwind: '$names' },
+      { $group: { _id: '$names' } },
+    ]);
+    res.json({ types: rows.map((r) => r._id).filter(Boolean).sort() });
   } catch (err) {
     next(err);
   }
@@ -75,11 +84,11 @@ router.get('/tradepros', async (req, res, next) => {
   try {
     const featured = req.query.featured === '1';
     const tradePros = await TradePro.find(featured ? { photo: { $nin: [null, ''] } } : {})
-      .select('fullName professionality photo hourlyRate address avgGrade gradeCount')
+      .select('fullName professionality photo hourlyRate address avgGrade gradeCount trades')
       .sort(featured ? { gradeCount: -1, avgGrade: -1, createdAt: -1 } : { createdAt: -1 })
       .limit(publicLimit(req.query.limit))
       .lean();
-    res.json({ tradePros });
+    res.json({ tradePros: tradePros.map(withTrades) });
   } catch (err) {
     next(err);
   }
@@ -129,8 +138,13 @@ router.get('/admin/stats', protect, adminOnly, async (_req, res, next) => {
       Contractor.countDocuments(),
       Site.countDocuments(),
       WorkHoursOrder.aggregate([{ $group: { _id: null, total: { $sum: '$order_sum' } } }]),
+      // Trade pros per trade — a pro who offers two trades counts in both
       TradePro.aggregate([
-        { $group: { _id: '$professionality', count: { $sum: 1 } } },
+        { $project: { names: { $cond: [
+          { $gt: [{ $size: { $ifNull: ['$trades', []] } }, 0] }, '$trades.name', ['$professionality'],
+        ] } } },
+        { $unwind: '$names' },
+        { $group: { _id: '$names', count: { $sum: 1 } } },
         { $sort: { count: -1 } },
       ]),
       WorkHoursOrder.aggregate([
@@ -223,10 +237,10 @@ router.delete('/admin/contractors/:id', protect, adminOnly, async (req, res, nex
 router.get('/admin/tradepros', protect, adminOnly, async (_req, res, next) => {
   try {
     const tradePros = await TradePro.find({})
-      .select('fullName photo professionality email hourlyRate avgGrade gradeCount')
+      .select('fullName photo professionality email hourlyRate avgGrade gradeCount trades')
       .sort({ createdAt: -1 })
       .lean();
-    res.json({ tradePros });
+    res.json({ tradePros: tradePros.map(withTrades) });
   } catch (err) {
     next(err);
   }
@@ -235,49 +249,74 @@ router.get('/admin/tradepros', protect, adminOnly, async (_req, res, next) => {
 // Admin — update a trade professional
 router.patch('/admin/tradepros/:id', protect, adminOnly, async (req, res, next) => {
   try {
-    const { fullName, professionality, email, hourlyRate } = req.body;
+    const { fullName, professionality, email, hourlyRate, trades: tradesInput } = req.body;
     const update = {};
     if (fullName        !== undefined) update.fullName        = fullName;
-    if (professionality !== undefined) {
-      const tradeName = cleanTradeName(professionality);
-      if (tradeName) {
-        update.professionality = tradeName;
-      } else {
+    if (email           !== undefined) update.email           = email;
+
+    // Trades and their rates (utils/tradeList.js): the whole list, or — from an
+    // older dashboard — the main trade's name and/or rate
+    let newTrades;
+    if (tradesInput !== undefined) {
+      // (a stored trade sent back unchanged is kept — see parseTradeList)
+      const storedPro = await TradePro.findById(req.params.id).select('professionality trades hourlyRate').lean();
+      const parsed = parseTradeList(tradesInput, { stored: proTrades(storedPro) });
+      if (parsed.error) return res.status(400).json(parsed.error);
+      newTrades = parsed.trades;
+    } else if (professionality !== undefined || hourlyRate !== undefined) {
+      const current = await TradePro.findById(req.params.id).select('professionality trades hourlyRate').lean();
+      if (!current) return res.status(404).json({ message: 'Trade professional not found' });
+      newTrades = proTrades(current).map((t) => ({ ...t }));
+      if (!newTrades.length) newTrades = [{ name: '', hourlyRate: 0 }];
+      // "Painter, Plumber" is the pro's trade LINE, not a trade name — sent
+      // back unchanged it must not replace the main trade
+      const unchangedLine = professionality !== undefined && String(professionality).trim() === tradesLabel(current);
+      if (professionality !== undefined && !unchangedLine) {
+        const tradeName = cleanTradeName(professionality);
+        if (tradeName && newTrades.slice(1).some((t) => String(t.name).toLowerCase() === tradeName.toLowerCase())) {
+          return res.status(400).json({ code: 'trade_duplicate', tradeName, message: `${tradeName} is already in this pro's trades.` });
+        }
+        if (tradeName) newTrades[0].name = tradeName;
         // Unchanged old value: the other fields can still be edited
-        const current = await TradePro.findById(req.params.id).select('professionality').lean();
-        if (!current) return res.status(404).json({ message: 'Trade professional not found' });
-        if (current.professionality !== professionality) {
+        else if (newTrades[0].name !== professionality) {
           return res.status(400).json({ code: 'trade_required', message: TRADE_NAME_MESSAGE });
         }
       }
-    }
-    if (email           !== undefined) update.email           = email;
-
-    // The hourly rate can be changed, never removed — the booking deposit and
-    // the job's pay are calculated from it, and a pro without one can't be
-    // approved for a job or save their own profile. An empty field used to be
-    // saved as "no rate" (and 0 was accepted).
-    if (hourlyRate !== undefined) {
-      const empty = hourlyRate === '' || hourlyRate === null;
-      if (empty) {
-        const current = await TradePro.findById(req.params.id).select('hourlyRate').lean();
-        if (!current) return res.status(404).json({ message: 'Trade professional not found' });
-        // A pro who already has no rate (old account): the other fields can still be edited
-        if (validHourlyRate(current.hourlyRate)) {
-          return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate can\'t be removed. Enter a number above $0.' });
+      // The hourly rate can be changed, never removed — the booking deposit and
+      // the job's pay are calculated from it. An empty field used to be saved
+      // as "no rate" (and 0 was accepted).
+      if (hourlyRate !== undefined) {
+        const empty = hourlyRate === '' || hourlyRate === null;
+        if (empty) {
+          // A pro who already has no rate (old account): the other fields can still be edited
+          if (validHourlyRate(newTrades[0].hourlyRate)) {
+            return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate can\'t be removed. Enter a number above $0.' });
+          }
+        } else if (!acceptableHourlyRate(hourlyRate)) {
+          return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate must be between $1 and $1,000, in whole dollars (no cents).' });
+        } else {
+          newTrades[0].hourlyRate = Number(hourlyRate);
         }
-      } else if (!acceptableHourlyRate(hourlyRate)) {
-        return res.status(400).json({ code: 'hourly_rate_required', message: 'The hourly rate must be between $1 and $1,000, in whole dollars (no cents).' });
-      } else {
-        update.hourlyRate = Number(hourlyRate);
       }
+    }
+    if (newTrades) {
+      // A trade with open work stays on the list (see utils/workLogJob.js)
+      const current = await TradePro.findById(req.params.id).select('professionality trades hourlyRate').lean();
+      if (!current) return res.status(404).json({ message: 'Trade professional not found' });
+      const takenOff = tradesTakenOff(proTrades(current), newTrades);
+      if (takenOff.length) {
+        const open = await openWorkInTrades(req.params.id, takenOff);
+        if (open.length) return res.status(409).json(tradeInUseError(open));
+      }
+      update.trades = newTrades;
+      update.$unset = { professionality: '', hourlyRate: '' };   // replaced by the list
     }
 
     const updated = await TradePro.findByIdAndUpdate(req.params.id, update, { new: true, runValidators: true })
-      .select('fullName photo professionality email hourlyRate avgGrade gradeCount')
+      .select('fullName photo professionality email hourlyRate avgGrade gradeCount trades')
       .lean();
     if (!updated) return res.status(404).json({ message: 'Trade professional not found' });
-    res.json({ tradePro: updated });
+    res.json({ tradePro: withTrades(updated) });
   } catch (err) {
     next(err);
   }
@@ -401,7 +440,7 @@ router.get('/admin/orders', protect, adminOnly, async (_req, res, next) => {
   try {
     const orders = await WorkHoursOrder.find({})
       .populate('contractor_id', 'companyName')
-      .populate('trade_id',      'fullName professionality')
+      .populate('trade_id',      'fullName professionality trades hourlyRate')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -416,7 +455,7 @@ router.get('/admin/orders', protect, adminOnly, async (_req, res, next) => {
         _id:             o._id,
         contractor_name: o.contractor_id?.companyName ?? '—',
         trade_name:      o.trade_id?.fullName ?? '—',
-        professionality: o.trade_id?.professionality ?? '—',
+        professionality: o.trade_professionality ?? (o.trade_id ? (proTrades(o.trade_id).map((t) => t.name).join(', ') || '—') : '—'),
         date:            o.date,
         actual_hours:    o.actual_hours,
         hourly_rate:     o.hourly_rate,

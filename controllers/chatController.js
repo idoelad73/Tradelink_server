@@ -1,3 +1,4 @@
+import { tradesLabel } from '../utils/tradeList.js';
 import mongoose from 'mongoose';
 import Chat from '../models/Chat.js';
 import TradePro from '../models/TradePro.js';
@@ -218,7 +219,7 @@ export async function getDirectChatPartners(req, res, next) {
       Chat.find({ [side.mine]: req.userId, siteId: null, [side.other]: { $in: ids } })
         .select({ contractorId: 1, tradeProId: 1, unreadContractor: 1, unreadTrade: 1, messages: { $slice: -1 } }).lean(),
       req.userType === 'contractor'
-        ? TradePro.find({ _id: { $in: ids } }).select('fullName photo professionality').lean()
+        ? TradePro.find({ _id: { $in: ids } }).select('fullName photo professionality trades hourlyRate').lean()
         : Contractor.find({ _id: { $in: ids } }).select('companyName').lean(),
     ]);
     const chatByPartner = new Map(chats.map((c) => [String(c[side.other]), c]));
@@ -238,7 +239,7 @@ export async function getDirectChatPartners(req, res, next) {
           tradeProId:   req.userType === 'contractor' ? p.partnerId : String(req.userId),
           fullName:     req.userType === 'contractor' ? person.fullName : person.companyName,
           photo:        person.photo ?? null,
-          trade:        person.professionality ?? null,
+          trade:        tradesLabel(person) || null,
           lastDate:     p.lastDate,
           lastMessage:  last ? { text: last.text || (last.fileName ? `📎 ${last.fileName}` : ''), sender: last.sender, at: last.timestamp } : null,
           lastAt,

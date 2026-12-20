@@ -63,7 +63,23 @@ export async function createDepositIntent(req, res, next) {
     const targets = await Message.find(isDirect
       ? { _id: messageId, contractor: req.userId }
       : { site: siteId, contractor: req.userId, type: { $in: BOOKING_TYPES }, status: 'approved', depositStatus: { $nin: DEPOSIT_HELD } }
-    ).select('stripeDepositIntentId depositStatus').lean();
+    ).select('stripeDepositIntentId depositStatus min_deposit').lean();
+
+    // The amount came from the browser and was held as sent. When every one of
+    // these bookings has its deposit on record, the hold must be their sum — a
+    // stale page (a booking added or changed meanwhile) or an edited request
+    // is refused with the right amount.
+    const alreadyHeld = isDirect && targets[0] && DEPOSIT_HELD.includes(targets[0].depositStatus);   // answered just below
+    if (!alreadyHeld && targets.length && targets.every((m) => Number(m.min_deposit) > 0)) {
+      const expected = parseFloat(targets.reduce((s, m) => s + Number(m.min_deposit), 0).toFixed(2));
+      if (Math.abs(expected - amt) > 0.01) {
+        return res.status(409).json({
+          code:     'deposit_amount_changed',
+          expected,
+          message:  `The deposit for these bookings is $${expected.toFixed(2)}. Please close this window and open it again.`,
+        });
+      }
+    }
 
     if (isDirect && targets[0] && DEPOSIT_HELD.includes(targets[0].depositStatus)) {
       return res.status(409).json({ code: 'deposit_already_held', message: 'A deposit is already held for this booking.' });
@@ -233,7 +249,7 @@ export async function handleWebhook(req, res) {
           // up holding depended on which payment route they took.
           const order = await WorkHoursOrder.findById(orderId)
             .populate('contractor_id', 'companyName email')
-            .populate('trade_id',      'fullName professionality email')
+            .populate('trade_id',      'fullName professionality email trades hourlyRate')
             .populate('site_id',       'name address')
             .lean();
 

@@ -13,7 +13,7 @@ const LINE  = '#e2e8f0';
 const CARD_BG = '#f0fdf4';
 const CARD_BORDER = '#86efac';
 
-function renderReceiptPdf({ receiptNumber, greetingName, firstRowLabel, firstRowValue,
+function renderReceiptPdf({ receiptNumber, greetingName, firstRowLabel, firstRowValue, tradeProfession,
   siteName, displayDate, actualHours, workersNo, hourlyRate, orderSum, feePercent,
   feeSign, feeDollars, totalLabel, totalAmount, showFee = true, showOrderTotal = true }) {
   return new Promise((resolve, reject) => {
@@ -59,6 +59,8 @@ function renderReceiptPdf({ receiptNumber, greetingName, firstRowLabel, firstRow
     // ── Order summary card ─────────────────────────────────────────────────
     const rows = [
       [firstRowLabel, firstRowValue],
+      // which of the pro's trades the job was for (a pro may offer several)
+      ...(tradeProfession ? [['Trade', tradeProfession]] : []),
       ['Site', siteName],
       ['Date', displayDate],
       ['Hours', `${actualHours}h`],
@@ -128,10 +130,10 @@ function renderReceiptPdf({ receiptNumber, greetingName, firstRowLabel, firstRow
 
 // PDF sent to the contractor — shows the full order total charged. TradeLink's
 // commission is NOT shown on the contractor's copy.
-export function contractorReceiptPdf({ receiptNumber, contractorName, tradeName, siteName,
+export function contractorReceiptPdf({ receiptNumber, contractorName, tradeName, tradeProfession, siteName,
   displayDate, actualHours, workersNo, hourlyRate, orderSum }) {
   return renderReceiptPdf({
-    receiptNumber,
+    receiptNumber, tradeProfession,
     greetingName:  contractorName ?? 'Contractor',
     firstRowLabel: 'Trade Pro',
     firstRowValue: tradeName,
@@ -144,10 +146,10 @@ export function contractorReceiptPdf({ receiptNumber, contractorName, tradeName,
 
 // PDF sent to the trade pro — shows only what they were paid: no job total and
 // no TradeLink commission.
-export function tradeReceiptPdf({ receiptNumber, tradeName, contractorName, siteName,
+export function tradeReceiptPdf({ receiptNumber, tradeName, tradeProfession, contractorName, siteName,
   displayDate, actualHours, workersNo, hourlyRate, orderSum, feePercent, feeDollars, payoutAmount }) {
   return renderReceiptPdf({
-    receiptNumber,
+    receiptNumber, tradeProfession,
     greetingName:  tradeName,
     firstRowLabel: 'Contractor',
     firstRowValue: contractorName ?? '—',

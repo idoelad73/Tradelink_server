@@ -209,7 +209,7 @@ describe('admin Edit Site keeps the ZIP and city when the location was not edite
 
 // ── Edit Trade User: hourly rate ──────────────────────────────────────────────
 describe('admin Edit Trade User cannot remove or zero the hourly rate', () => {
-  const rateOf = async (pro) => (await TradePro.findById(pro._id).lean()).hourlyRate ?? null;
+  const rateOf = async (pro) => (await TradePro.findById(pro._id).lean()).trades[0].hourlyRate ?? null;
 
   it('an empty rate is refused and nothing is saved', async () => {
     const admin = await createAdmin();
@@ -221,7 +221,7 @@ describe('admin Edit Trade User cannot remove or zero the hourly rate', () => {
       expect(res.body.code).toBe('hourly_rate_required');
     }
     const saved = await TradePro.findById(pro._id).lean();
-    expect(saved.hourlyRate).toBe(50);
+    expect(saved.trades[0].hourlyRate).toBe(50);
     expect(saved.fullName).toBe('Pat Tradesman');
   });
 
@@ -255,7 +255,7 @@ describe('admin Edit Trade User cannot remove or zero the hourly rate', () => {
     expect(res.status).toBe(200);
     const saved = await TradePro.findById(pro._id).lean();
     expect(saved.fullName).toBe('New Name');
-    expect(saved.hourlyRate ?? null).toBeNull();
+    expect(saved.trades[0].hourlyRate).toBe(0);   // still no rate
   });
 
   it('an edit that does not send the rate leaves it alone', async () => {
@@ -264,7 +264,7 @@ describe('admin Edit Trade User cannot remove or zero the hourly rate', () => {
 
     await patchPro(admin, pro, { fullName: 'New Name' }).expect(200);
     const saved = await TradePro.findById(pro._id).lean();
-    expect(saved).toMatchObject({ fullName: 'New Name', hourlyRate: 50 });
+    expect(saved).toMatchObject({ fullName: 'New Name', trades: [{ name: 'Painter', hourlyRate: 50 }] });
   });
 
   it('answers 404 for a trade pro that does not exist', async () => {

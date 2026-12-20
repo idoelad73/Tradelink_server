@@ -45,15 +45,17 @@ const jobLabel = (siteName) => {
 };
 
 // Sent to the contractor.
-export function contractorReceiptEmail({ contractorName, tradeName, siteName, pdfAttached, receiptNumber }) {
-  const subject = `🧾 Payment Receipt — ${tradeName} · ${jobLabel(siteName)} — TradeLink`;
+export function contractorReceiptEmail({ contractorName, tradeName, tradeProfession, siteName, pdfAttached, receiptNumber }) {
+  const who = tradeProfession ? `${tradeName} (${tradeProfession})` : tradeName;
+  const subject = `🧾 Payment Receipt — ${who} · ${jobLabel(siteName)} — TradeLink`;
   const html = receiptShell({ greetingName: contractorName ?? 'Contractor', pdfAttached, receiptNumber });
   return { subject, html };
 }
 
 // Sent to the trade pro.
-export function tradeReceiptEmail({ tradeName, siteName, pdfAttached, receiptNumber }) {
-  const subject = `🧾 Payment Receipt — ${jobLabel(siteName)} — TradeLink`;
+export function tradeReceiptEmail({ tradeName, tradeProfession, siteName, pdfAttached, receiptNumber }) {
+  const job = tradeProfession ? `${tradeProfession} · ${jobLabel(siteName)}` : jobLabel(siteName);
+  const subject = `🧾 Payment Receipt — ${job} — TradeLink`;
   const html = receiptShell({ greetingName: tradeName, pdfAttached, receiptNumber });
   return { subject, html };
 }

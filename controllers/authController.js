@@ -7,6 +7,7 @@ import Contractor from '../models/Contractor.js';
 import { uploadPhoto, uploadDocument } from '../utils/cloudinary.js';
 import { ensureTradeStripeAccount } from '../utils/tradeStripeAccount.js';
 import { locateByAddress, usesLiveGps, hasNoPosition, retryMissingPosition } from '../utils/tradeProLocation.js';
+import { parseTradeList } from '../utils/tradeList.js';
 import { validHourlyRate, acceptableHourlyRate, isRateOutOfRange, RATE_RANGE_MESSAGE } from '../utils/hourlyRate.js';
 import { sendMail } from '../utils/mailer.js';
 import { validatePassword } from '../utils/passwordPolicy.js';
@@ -114,7 +115,7 @@ export async function registerTrade(req, res, next) {
       city, state, zip,
       professionality, locationConsent, latitude, longitude,
       hourlyRate, termsVersion, employmentType,
-      dob, stripeTosAccepted,
+      dob, stripeTosAccepted, trades: tradesInput,
     } = req.body;
 
     const pw = validatePassword(password);
@@ -128,19 +129,32 @@ export async function registerTrade(req, res, next) {
     const text = requireText({ fullName: [fullName, 'Full name'], phone: [phone, 'Phone'] });
     if (text.error) return res.status(400).json(text.error);
 
+    // The trades the pro offers, each with its own hourly rate — bookings,
+    // deposits and pay are all calculated from it (utils/tradeList.js).
+    // The app sends the list; an older client may still send one trade + rate.
+    let trades;
+    if (tradesInput !== undefined) {
+      const parsed = parseTradeList(tradesInput);
+      if (parsed.error) return res.status(400).json(parsed.error);
+      trades = parsed.trades;
+    }
+
     // Hourly rate is required — bookings, deposits and pay are all calculated from it
-    if (!validHourlyRate(hourlyRate) && !isRateOutOfRange(hourlyRate)) {
+    if (!trades && !validHourlyRate(hourlyRate) && !isRateOutOfRange(hourlyRate)) {
       return res.status(400).json({ code: 'hourly_rate_required', message: 'Please enter your hourly rate (a number above $0).' });
     }
     // …and a real one: $1 to $1,000, whole cents (0.001 used to be accepted)
-    if (!acceptableHourlyRate(hourlyRate)) {
+    if (!trades && !acceptableHourlyRate(hourlyRate)) {
       return res.status(400).json({ code: 'hourly_rate_required', message: RATE_RANGE_MESSAGE });
     }
 
     // The trade is matched against the trades projects need — a plain name only
-    const tradeName = cleanTradeName(professionality);
-    if (!tradeName) {
-      return res.status(400).json({ code: 'trade_required', message: TRADE_NAME_MESSAGE });
+    if (!trades) {
+      const tradeName = cleanTradeName(professionality);
+      if (!tradeName) {
+        return res.status(400).json({ code: 'trade_required', message: TRADE_NAME_MESSAGE });
+      }
+      trades = [{ name: tradeName, hourlyRate: Number(hourlyRate) }];
     }
 
     // Work type is required: 'self_employed' | 'subcontractor'
@@ -189,9 +203,8 @@ export async function registerTrade(req, res, next) {
     const user = await TradePro.create({
       fullName: text.values.fullName, email, password, phone: text.values.phone, address: cleanText(address),
       city: cleanText(city), state: cleanText(state).toUpperCase(), zip: String(zip).trim(),
-      professionality: tradeName,
+      trades,
       employmentType,
-      hourlyRate: Number(hourlyRate),
       photo, licenseDoc, insuranceDoc, cv,
       locationConsent: consent,
       location: {

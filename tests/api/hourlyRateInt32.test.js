@@ -7,14 +7,19 @@ import Message from '../../models/Message.js';
 import {
   validHourlyRate, acceptableHourlyRate, wholeDollars, NOT_INT32_RATE, HOURLY_RATE_TO_INT32,
 } from '../../utils/hourlyRate.js';
+import { rateFor } from '../../utils/tradeList.js';
 import { createContractor, createTradePro, createAdmin, asContractor, asTrade } from '../helpers/factories.js';
 
-// The hourly rate is stored as Int32 (whole dollars) with default 0.
-// 0 means "no rate": such a trade pro cannot be booked until they set one.
+// Each trade's hourly rate (TradePro.trades[].hourlyRate) is stored as Int32 —
+// whole dollars. 0 means "no rate": such a trade pro cannot be booked until
+// they set one. Accounts not moved to the list yet keep the old single
+// `hourlyRate` field, read the same way (utils/tradeList.js).
 
 const { Double } = mongoose.mongo;
-const raw     = (id) => TradePro.collection.findOne({ _id: id });
-const isInt32 = async (id) => (await TradePro.collection.countDocuments({ _id: id, hourlyRate: { $type: 'int' } })) === 1;
+const raw        = (id) => TradePro.collection.findOne({ _id: id });
+const isInt32    = async (id) => (await TradePro.collection.countDocuments({ _id: id, 'trades.0.hourlyRate': { $type: 'int' } })) === 1;
+const oldIsInt32 = async (id) => (await TradePro.collection.countDocuments({ _id: id, hourlyRate: { $type: 'int' } })) === 1;
+const storedRate = async (id) => (await raw(id)).trades[0].hourlyRate;
 
 const register = (hourlyRate) => {
   const email = `t${Date.now()}${Math.random().toString(36).slice(2)}@test.local`;
@@ -27,19 +32,16 @@ const register = (hourlyRate) => {
   return req.then((res) => ({ res, email }));
 };
 
-describe('TradePro.hourlyRate — Int32, default 0', () => {
-  it('is declared as Int32 with default 0', () => {
-    const path = TradePro.schema.path('hourlyRate');
-    expect(path.instance).toBe('Int32');
-    expect(path.options.default).toBe(0);
+describe('TradePro.trades[].hourlyRate — Int32', () => {
+  it('is declared as Int32', () => {
+    expect(TradePro.schema.path('trades').schema.path('hourlyRate').instance).toBe('Int32');
   });
 
-  it('an account created without a rate gets 0, stored as Int32', async () => {
-    const pro = await createTradePro({ hourlyRate: undefined });
-    expect(pro.hourlyRate).toBe(0);
-    expect((await raw(pro._id)).hourlyRate).toBe(0);
+  it('a trade without a rate is stored as 0 (no rate), as Int32', async () => {
+    const pro = await createTradePro({ hourlyRate: null });
+    expect(await storedRate(pro._id)).toBe(0);
     expect(await isInt32(pro._id)).toBe(true);
-    expect(validHourlyRate(pro.hourlyRate)).toBe(false);   // 0 = no rate
+    expect(rateFor(pro, 'Painter')).toBeNull();   // 0 = no rate
   });
 
   it('a rate is stored as Int32', async () => {
@@ -63,11 +65,11 @@ describe('Saving a rate — whole dollars only, $1 to $1,000', () => {
     const { res, email } = await register('62');
     expect(res.status).toBe(201);
     const saved = await TradePro.findOne({ email }).lean();
-    expect(saved.hourlyRate).toBe(62);
+    expect(saved.trades).toEqual([{ name: 'Electrician', hourlyRate: 62 }]);
     expect(await isInt32(saved._id)).toBe(true);
   });
 
-  it('sign-up still needs a rate (the default 0 does not replace it)', async () => {
+  it('sign-up still needs a rate', async () => {
     expect((await register(undefined)).res.status).toBe(400);
     expect((await register('0')).res.status).toBe(400);
   });
@@ -77,10 +79,10 @@ describe('Saving a rate — whole dollars only, $1 to $1,000', () => {
     const res = await request(app).patch('/api/trade/me').set(asTrade(pro)).send({ hourlyRate: '75.25' });
     expect(res.status).toBe(400);
     expect(res.body.message).toMatch(/whole dollars/i);
-    expect((await raw(pro._id)).hourlyRate).toBe(50);
+    expect(await storedRate(pro._id)).toBe(50);
 
     await request(app).patch('/api/trade/me').set(asTrade(pro)).send({ hourlyRate: '75' }).expect(200);
-    expect((await raw(pro._id)).hourlyRate).toBe(75);
+    expect(await storedRate(pro._id)).toBe(75);
     expect(await isInt32(pro._id)).toBe(true);
   });
 
@@ -89,16 +91,16 @@ describe('Saving a rate — whole dollars only, $1 to $1,000', () => {
     const pro   = await createTradePro({ hourlyRate: 50 });
     const res = await request(app).patch(`/api/admin/tradepros/${pro._id}`).set(asContractor(admin)).send({ hourlyRate: '75.5' });
     expect(res.status).toBe(400);
-    expect((await raw(pro._id)).hourlyRate).toBe(50);
+    expect(await storedRate(pro._id)).toBe(50);
   });
 });
 
-describe('Accounts saved before the change', () => {
+describe('Accounts saved before the change (still on the old single rate)', () => {
   /** A stored rate exactly as an old account holds it */
-  async function oldPro(storedRate) {
-    const pro = await createTradePro({ hourlyRate: 50 });
+  async function oldPro(stored) {
+    const pro = await createTradePro({ legacy: true, hourlyRate: 50 });
     await TradePro.collection.updateOne({ _id: pro._id },
-      storedRate === undefined ? { $unset: { hourlyRate: '' } } : { $set: { hourlyRate: storedRate } });
+      stored === undefined ? { $unset: { hourlyRate: '' } } : { $set: { hourlyRate: stored } });
     return pro;
   }
 
@@ -147,7 +149,8 @@ describe('Accounts saved before the change', () => {
     ];
     const pros = [];
     for (const [stored] of cases) pros.push(await oldPro(stored));
-    const untouched = await createTradePro({ hourlyRate: 75 });
+    const untouchedOld = await createTradePro({ legacy: true, hourlyRate: 75 });
+    const onTheList    = await createTradePro({ hourlyRate: 80 });   // rates in `trades` — not this fix's business
 
     expect(await TradePro.collection.countDocuments(NOT_INT32_RATE)).toBe(cases.length);
     const result = await TradePro.collection.updateMany(NOT_INT32_RATE, HOURLY_RATE_TO_INT32);
@@ -155,9 +158,10 @@ describe('Accounts saved before the change', () => {
 
     for (let i = 0; i < cases.length; i++) {
       expect((await raw(pros[i]._id)).hourlyRate, `stored ${String(cases[i][0])}`).toBe(cases[i][1]);
-      expect(await isInt32(pros[i]._id)).toBe(true);
+      expect(await oldIsInt32(pros[i]._id)).toBe(true);
     }
-    expect((await raw(untouched._id)).hourlyRate).toBe(75);
+    expect((await raw(untouchedOld._id)).hourlyRate).toBe(75);
+    expect((await raw(onTheList._id)).hourlyRate).toBeUndefined();   // no old field added to it
     expect(await TradePro.collection.countDocuments(NOT_INT32_RATE)).toBe(0);
   });
 });

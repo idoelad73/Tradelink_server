@@ -1,5 +1,6 @@
 import stripe from './stripe.js';
 import TradePro from '../models/TradePro.js';
+import { primaryTrade, tradesLabel } from './tradeList.js';
 
 /**
  * Trade pro Stripe "wallet" account.
@@ -97,9 +98,10 @@ export async function ensureTradeStripeAccount(pro, { ip, userAgent, dob } = {})
     business_type: 'individual',
     capabilities:  { transfers: { requested: true } },
     business_profile: {
-      mcc:                 MCC_BY_TRADE[pro.professionality] ?? '1520',
+      // Stripe takes one category: the pro's main trade
+      mcc:                 MCC_BY_TRADE[primaryTrade(pro)?.name] ?? '1520',
       url:                 businessUrl(),
-      product_description: `${pro.professionality || 'Trade'} services booked through TradeLink`,
+      product_description: `${tradesLabel(pro, 'Trade')} services booked through TradeLink`,
     },
     // The pro accepted Stripe's Connected Account Agreement in TradeLink
     tos_acceptance: {

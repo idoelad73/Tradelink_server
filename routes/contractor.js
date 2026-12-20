@@ -79,6 +79,7 @@ router.post('/sites/:id/work-plan/request-date', requestWorkPlanDate);
 router.patch('/sites/:id/work-plan',          updateWorkPlanDate);
 router.delete('/sites/:id/work-plan',         deleteWorkPlanTrade);
 router.get('/sites/:id/find-trades',  findTrades);
+router.get('/find-trades',            findTrades);   // free Quick Search — no project yet
 router.patch('/sites/:id',            upload.single('photo'), updateSite);
 router.get('/sites/:id/open-items',    getSiteOpenItemsHandler);
 router.delete('/sites/:id',           deleteSite);

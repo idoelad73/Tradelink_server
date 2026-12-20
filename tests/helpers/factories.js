@@ -27,18 +27,27 @@ export async function createAdmin(overrides = {}) {
   return createContractor({ user_type: 'admin', ...overrides });
 }
 
+/**
+ * A trade pro. Trades are a list now (TradePro.trades); for brevity a test may
+ * still say `professionality` / `hourlyRate` — they become a one-trade list.
+ * `hourlyRate: null` = a pro with no rate set (stored as 0).
+ * `legacy: true` keeps the OLD two fields instead (an account not migrated yet).
+ */
 export async function createTradePro(overrides = {}) {
+  const { professionality = 'Painter', hourlyRate = 50, trades, legacy, ...rest } = overrides;
+  const tradeFields = legacy
+    ? { professionality, hourlyRate }
+    : { trades: trades ?? [{ name: professionality, hourlyRate: hourlyRate ?? 0 }] };
   return TradePro.create({
     fullName:        'Pat Tradesman',
     email:           uniq('trade'),
     password:        TEST_PASSWORD,
     phone:           '5550200',
     address:         '2 Main St, New York, NY',
-    professionality: 'Painter',
-    hourlyRate:      50,
+    ...tradeFields,
     stripeAccountId: 'acct_ready',
     stripeOnboarded: true,
-    ...overrides,
+    ...rest,
   });
 }
 

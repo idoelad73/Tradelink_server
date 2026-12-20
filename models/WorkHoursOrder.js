@@ -43,7 +43,13 @@ const workHoursOrderSchema = new Schema(
       required: true,
     },
     hourly_rate: {
-      type:    Number,    // TradePro.hourlyRate at the time this record was last enriched
+      type:    Number,    // the pro's rate for `trade_professionality` when the work was approved
+      default: null,
+    },
+    // The trade this work was booked for — a pro may offer several, each with
+    // its own rate (utils/tradeList.js). null on orders from before.
+    trade_professionality: {
+      type:    String,
       default: null,
     },
     workers_no: {

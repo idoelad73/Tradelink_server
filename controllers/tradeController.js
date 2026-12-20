@@ -21,6 +21,10 @@ import { saveTradeProLocation, usesLiveGps, hasNoPosition, retryMissingPosition 
 import { owedDollars } from '../utils/orderPayout.js';
 import { exactCaseInsensitive } from '../utils/escapeRegex.js';
 import { cleanTradeName, TRADE_NAME_MESSAGE } from '../utils/tradeName.js';
+import { tradeOfBooking, bookedTradesByDay, dayOpenForTrade, bookingsOn } from '../utils/bookedTrade.js';
+import { withWorkLogLock, WorkLogBusyError, openWorkInTrades, tradesTakenOff, tradeInUseError, approvedOrderForJob, pendingRequestForJob } from '../utils/workLogJob.js';
+import { tradesLabel } from '../utils/tradeList.js';
+import { proTrades, tradeNames, primaryTrade, rateFor, bookedTradeName, offersTrade, parseTradeList, withTrades, offersTradeFilter, tradeEntry as proTradeEntry } from '../utils/tradeList.js';
 import { receiptIdFilter, receiptTextFilter } from '../utils/receiptFilters.js';
 import { retryPendingReceipts } from '../utils/receipts.js';
 import { cleanText, requireText, validZip, ZIP_MESSAGE } from '../utils/requiredText.js';
@@ -99,7 +103,7 @@ export async function getMe(req, res, next) {
     // WorkingHoursModal needs:
     //   • totalHours  — minimum hours guard (from site tradesNeeded)
     //   • workers_no  — workers THIS trade pro is bringing (from accepted application msg)
-    if (tradeObj.bookings?.length && tradeObj.professionality) {
+    if (tradeObj.bookings?.length && proTrades(tradeObj).length) {
       const siteIds = [...new Set(
         tradeObj.bookings.filter(b => b.siteId).map(b => String(b.siteId))
       )];
@@ -109,7 +113,7 @@ export async function getMe(req, res, next) {
         const [sites, acceptedMsgs] = await Promise.all([
           Site.find(
             { _id: { $in: siteIds } },
-            { 'tradesNeeded.name': 1, 'tradesNeeded.totalHours': 1, 'tradesNeeded.budgetType': 1 }
+            { 'tradesNeeded.name': 1, 'tradesNeeded.totalHours': 1, 'tradesNeeded.budgetType': 1, 'tradesNeeded.tradeProId': 1 }
           ).lean(),
           // 2. Fetch workersOffered from the trade pro's accepted application for each site
           Message.find({
@@ -121,10 +125,12 @@ export async function getMe(req, res, next) {
         ]);
 
         const siteMap = {};
+        const slotsBySite = {};      // every slot of the project, for a booking that names its trade
         for (const site of sites) {
-          const entry = site.tradesNeeded?.find(
-            t => t.name?.toLowerCase() === tradeObj.professionality.toLowerCase()
-          );
+          slotsBySite[String(site._id)] = site.tradesNeeded ?? [];
+          // The slot this pro fills (they may offer several trades)
+          const entry = site.tradesNeeded?.find((t) => String(t.tradeProId) === String(req.userId) && offersTrade(tradeObj, t.name))
+            ?? site.tradesNeeded?.find((t) => offersTrade(tradeObj, t.name));
           if (entry) {
             siteMap[String(site._id)] = {
               totalHours: entry.totalHours ?? null,
@@ -132,6 +138,15 @@ export async function getMe(req, res, next) {
             };
           }
         }
+        // A pro booked on one project for two trades: each booking gets the
+        // hours of ITS trade (both used to get the hours of the first one)
+        const infoFor = (b) => {
+          const own = b.tradeName && slotsBySite[String(b.siteId)]
+            ?.find((t) => String(t.name ?? '').toLowerCase() === String(b.tradeName).toLowerCase());
+          return own
+            ? { totalHours: own.totalHours ?? null, budgetType: own.budgetType ?? null }
+            : siteMap[String(b.siteId)];
+        };
 
         // workers_no = what this trade pro offered (from their accepted application)
         const workersBySite = {};
@@ -140,7 +155,7 @@ export async function getMe(req, res, next) {
         }
 
         tradeObj.bookings = tradeObj.bookings.map(b => {
-          const siteInfo = siteMap[String(b.siteId)];
+          const siteInfo = infoFor(b);
           // Booking document stores workers_no directly; fall back to accepted application message
           const workers  = b.workers_no || workersBySite[String(b.siteId)] || 1;
           return siteInfo
@@ -154,7 +169,7 @@ export async function getMe(req, res, next) {
     // moment the trade pro APPLIED — hide them until the contractor confirms.
     tradeObj.bookings = await maskBookingsForTrade(req.userId, tradeObj.bookings);
 
-    res.json({ trade: { ...tradeObj, availabilityMessages: messageCount } });
+    res.json({ trade: { ...withTrades(tradeObj), availabilityMessages: messageCount } });
   } catch (err) {
     next(err);
   }
@@ -163,7 +178,7 @@ export async function getMe(req, res, next) {
 // PATCH /api/trade/me
 export async function updateMe(req, res, next) {
   try {
-    const { fullName, phone, address, city, state, zip, professionality, hourlyRate, locationConsent, employmentType } = req.body;
+    const { fullName, phone, address, city, state, zip, professionality, hourlyRate, locationConsent, employmentType, trades: tradesInput } = req.body;
     const updates = {};
     // Work type is mandatory, as at sign-up: it can be changed, not cleared
     // ('' used to clear it here).
@@ -196,28 +211,62 @@ export async function updateMe(req, res, next) {
       if (!validZip(zip)) return res.status(400).json({ code: 'zip_required', field: 'zip', message: ZIP_MESSAGE });
       updates.zip = String(zip).trim();
     }
-    if (professionality !== undefined) {
-      const tradeName = cleanTradeName(professionality);
-      if (tradeName) {
-        updates.professionality = tradeName;
-      } else {
-        // Trade Info sends the whole form back: an old account whose stored
-        // trade would not pass today can still save its other fields.
-        const current = await TradePro.findById(req.userId).select('professionality').lean();
-        if (!current || current.professionality !== professionality) {
+    // ── Trades and their rates (utils/tradeList.js) ──
+    // The app sends the whole list. An older client may still send one trade
+    // and/or one rate: those change the MAIN trade (the first in the list).
+    let newTrades;
+    if (tradesInput !== undefined) {
+      const storedPro = await TradePro.findById(req.userId).select('professionality trades hourlyRate').lean();
+      const parsed = parseTradeList(tradesInput, { stored: proTrades(storedPro) });
+      if (parsed.error) return res.status(400).json(parsed.error);
+      newTrades = parsed.trades;
+    } else if (professionality !== undefined || hourlyRate !== undefined) {
+      const current = await TradePro.findById(req.userId).select('professionality trades hourlyRate').lean();
+      newTrades = proTrades(current).map((t) => ({ ...t }));
+      if (!newTrades.length) newTrades = [{ name: '', hourlyRate: 0 }];
+      // The app shows "Painter, Plumber" as the pro's trade line; an older
+      // version sends that line back with its form. It is not a trade name:
+      // it used to REPLACE the main trade (the pro was no longer found as a
+      // Painter). The line as it stands means "unchanged".
+      const unchangedLine = professionality !== undefined && String(professionality).trim() === tradesLabel(current);
+      if (professionality !== undefined && !unchangedLine) {
+        const tradeName = cleanTradeName(professionality);
+        if (tradeName) {
+          // …and it cannot turn the main trade into one already in the list
+          if (newTrades.slice(1).some((t) => String(t.name).toLowerCase() === tradeName.toLowerCase())) {
+            return res.status(400).json({ code: 'trade_duplicate', tradeName, message: `${tradeName} is already in your trades.` });
+          }
+          newTrades[0].name = tradeName;
+        } else if (newTrades[0].name !== professionality) {
+          // Trade Info sends the whole form back: an old account whose stored
+          // trade would not pass today can still save its other fields.
           return res.status(400).json({ code: 'trade_required', message: TRADE_NAME_MESSAGE });
         }
       }
+      if (hourlyRate !== undefined) {
+        // Can be changed, not removed — bookings and deposits need it
+        if (!validHourlyRate(hourlyRate) && !isRateOutOfRange(hourlyRate)) {
+          return res.status(400).json({ code: 'hourly_rate_required', message: 'Your hourly rate must be a number above $0.' });
+        }
+        if (!acceptableHourlyRate(hourlyRate)) {
+          return res.status(400).json({ code: 'hourly_rate_required', message: RATE_RANGE_MESSAGE });
+        }
+        newTrades[0].hourlyRate = Number(hourlyRate);
+      }
     }
-    if (hourlyRate !== undefined) {
-      // Can be changed, not removed — bookings and deposits need it
-      if (!validHourlyRate(hourlyRate) && !isRateOutOfRange(hourlyRate)) {
-        return res.status(400).json({ code: 'hourly_rate_required', message: 'Your hourly rate must be a number above $0.' });
+    if (newTrades) {
+      // A trade with open work stays on the list (its rate can change): the
+      // job's pay is that trade's rate, and with the trade gone the hours
+      // were saved and approved as $0.
+      const current  = await TradePro.findById(req.userId).select('professionality trades hourlyRate').lean();
+      const takenOff = tradesTakenOff(proTrades(current), newTrades);
+      if (takenOff.length) {
+        const open = await openWorkInTrades(req.userId, takenOff);
+        if (open.length) return res.status(409).json(tradeInUseError(open));
       }
-      if (!acceptableHourlyRate(hourlyRate)) {
-        return res.status(400).json({ code: 'hourly_rate_required', message: RATE_RANGE_MESSAGE });
-      }
-      updates.hourlyRate = Number(hourlyRate);
+      updates.trades = newTrades;
+      // the list replaces the old single trade + rate
+      updates.$unset = { professionality: '', hourlyRate: '' };
     }
     if (locationConsent !== undefined) updates.locationConsent = locationConsent === true || locationConsent === 'true';
 
@@ -250,7 +299,7 @@ export async function updateMe(req, res, next) {
       if (await retryMissingPosition(req.userId)) trade = await TradePro.findById(req.userId);
     }
     // Same masking as GET /me — this response carries the bookings snapshot too.
-    const tradeObj = trade.toObject();
+    const tradeObj = withTrades(trade.toObject());
     tradeObj.bookings = await maskBookingsForTrade(req.userId, tradeObj.bookings);
     res.json({ trade: tradeObj });
   } catch (err) {
@@ -292,7 +341,9 @@ export async function approveBooking(req, res) {
     const pro = await TradePro.findById(tradeId);
     if (!pro) return res.status(404).send(page('Error', '<p style="color:#ef4444;font-size:15px">Trade professional not found.</p>', '#ef4444'));
 
-    console.log(`  pro.professionality: ${pro.professionality}`);
+    // The trade this booking is for (the pro may offer several)
+    const bookedTrade = bookedTradeName(pro, tradeName);
+    console.log(`  booked trade  : ${bookedTrade}`);
 
     const displayDate = new Date(date + 'T12:00:00').toLocaleDateString('en-US', {
       weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
@@ -301,20 +352,22 @@ export async function approveBooking(req, res) {
     // Fetch site data for totalHours and workers_no calculation
     const site = siteId ? await Site.findById(siteId).select('tradesNeeded').lean() : null;
     const tradeSlot = site?.tradesNeeded?.find(
-      (t) => t.name?.toLowerCase() === (tradeName || pro.professionality || '').toLowerCase()
+      (t) => t.name?.toLowerCase() === (bookedTrade || '').toLowerCase()
     );
     console.log(`  site found    : ${site ? 'YES' : 'NO (siteId was null)'}`);
     console.log(`  tradeSlot     : ${tradeSlot ? JSON.stringify({ name: tradeSlot.name, workers_no: tradeSlot.workers_no }) : 'NOT FOUND'}`);
 
     // Pull any existing entry for same site, then push confirmed 'booked' with full context
     await TradePro.findByIdAndUpdate(tradeId, {
-      $pull: siteId ? { bookings: { siteId } } : { bookings: { siteName } },
+      // only this trade's booking — the pro may also be booked there for another trade
+      $pull: siteId ? { bookings: { siteId, tradeName: { $in: [bookedTrade, null, ''] } } } : { bookings: { siteName } },
     });
     await TradePro.findByIdAndUpdate(tradeId, {
       $push: { bookings: {
         siteId:       siteId ?? undefined,
         siteName,
         siteAddress,
+        tradeName:    bookedTrade || null,
         booking_date: date,
         dates:        [date],
         status:       'booked',
@@ -326,18 +379,22 @@ export async function approveBooking(req, res) {
 
     // Mark the matching pending availability message as approved
     // Also handles already-approved messages (re-click) by looking up by any status
+    // …the availability request of THIS trade. It used to take any pending
+    // message of that day — the request for the pro's other trade, or an hours
+    // request waiting for the contractor.
+    const thisRequest = {
+      tradePro: tradeId, requestedDate: date, type: 'availability',
+      tradeName: { $in: [exactCaseInsensitive(bookedTrade || ''), null, ''] },
+      ...(siteId ? { site: siteId } : {}),
+    };
     const approvedMsg = await Message.findOneAndUpdate(
-      { tradePro: tradeId, requestedDate: date, status: 'pending',
-        ...(siteId ? { site: siteId } : {}) },
+      { ...thisRequest, status: 'pending' },
       { status: 'approved' },
       { new: true }
     );
     // Fallback: message may already be approved (link clicked twice) — still find it for siteId
     const msgForSite = approvedMsg
-      ?? await Message.findOne({
-           tradePro: tradeId, requestedDate: date,
-           ...(siteId ? { site: siteId } : {}),
-         }).lean();
+      ?? await Message.findOne(thisRequest).lean();
 
     console.log(`[approveBooking] approvedMsg : ${approvedMsg ? 'FOUND+UPDATED' : 'null (already approved or not found)'}`);
     console.log(`[approveBooking] msgForSite  : ${msgForSite ? `site=${msgForSite.site}` : 'null'}`);
@@ -346,9 +403,9 @@ export async function approveBooking(req, res) {
     const resolvedSiteId = siteId || msgForSite?.site;
     console.log(`[approveBooking] resolvedSiteId: ${resolvedSiteId ?? '⚠️  NONE — skipping site update'}`);
 
-    if (resolvedSiteId && pro?.professionality) {
+    if (resolvedSiteId && bookedTrade) {
       const resolvedSite = site ?? await Site.findById(resolvedSiteId).select('tradesNeeded').lean();
-      const tradeKey = tradeName || pro.professionality;
+      const tradeKey = bookedTrade;
       const slot = resolvedSite?.tradesNeeded?.find(
         (t) => t.name?.toLowerCase() === tradeKey.toLowerCase()
       );
@@ -378,7 +435,7 @@ export async function approveBooking(req, res) {
       );
       console.log(`[approveBooking] Site.updateOne result: matched=${updateResult.matchedCount} modified=${updateResult.modifiedCount}`);
     } else {
-      console.log(`[approveBooking] ⚠️  SKIPPED site update — resolvedSiteId=${resolvedSiteId} professionality=${pro?.professionality}`);
+      console.log(`[approveBooking] ⚠️  SKIPPED site update — resolvedSiteId=${resolvedSiteId} trade=${bookedTrade}`);
     }
 
     const body = `
@@ -476,24 +533,30 @@ export async function getMessages(req, res, next) {
         .populate('contractor', 'companyName email')
         .sort({ createdAt: -1 })
         .lean(),
-      TradePro.findById(req.userId).select('professionality hourlyRate').lean(),
+      TradePro.findById(req.userId).select('professionality hourlyRate trades').lean(),
       // The bookings made when this trade pro said yes to a request — they
       // carry what each one is waiting for (confirmation, deposit, nothing)
       Message.find({ tradePro: req.userId, type: 'worker_offer' })
-        .select('contractor site requestedDate type status min_deposit depositStatus')
+        .select('contractor site requestedDate type status min_deposit depositStatus tradeName')
         .sort({ createdAt: -1 })
         .lean(),
     ]);
 
     // What a request the trade pro already answered is waiting for now — so
     // they are not left with "approved" and no idea what happens next.
-    const bookingKey = (m) => `${String(m.contractor?._id ?? m.contractor ?? '')}:${m.site ? String(m.site._id ?? m.site) : 'direct'}:${m.requestedDate || ''}`;
+    // …of the same trade: a pro asked for two trades by one contractor on one
+    // day has two bookings (it used to show the other trade's step on both).
+    // A booking saved without its trade stands for any trade.
+    const jobKey = (m, trade) => `${String(m.contractor?._id ?? m.contractor ?? '')}:${m.site ? String(m.site._id ?? m.site) : 'direct'}:${m.requestedDate || ''}:${String(trade ?? '').toLowerCase()}`;
     const offerByKey = new Map();
-    for (const o of offers) if (!offerByKey.has(bookingKey(o))) offerByKey.set(bookingKey(o), o);   // newest first
+    for (const o of offers) {                                                                   // newest first
+      const key = jobKey(o, o.tradeName);
+      if (!offerByKey.has(key)) offerByKey.set(key, o);
+    }
     const nextStepOf = (m) => {
       if (m.status !== 'approved') return null;
       if (m.type === 'approval') return bookingStep(m);
-      return bookingStep(offerByKey.get(bookingKey(m)));
+      return bookingStep(offerByKey.get(jobKey(m, m.tradeName)) ?? offerByKey.get(jobKey(m, '')));
     };
 
     // An availability request arrives BEFORE the contractor has confirmed
@@ -502,12 +565,13 @@ export async function getMessages(req, res, next) {
     const booked = await getBookedSiteIds(req.userId, messages.map((m) => m.site?._id));
     // Card details for the trade pro: what is needed and what it would pay
     const details = (m) => {
-      const slot    = m.site?.tradesNeeded?.find((t) => t.name?.toLowerCase() === (m.tradeName || pro?.professionality || '').toLowerCase());
+      const trade   = bookedTradeName(pro, m.tradeName);
+      const slot    = m.site?.tradesNeeded?.find((t) => t.name?.toLowerCase() === (trade || '').toLowerCase());
       const hours   = slot?.totalHours ?? m.totalHours ?? null;
       const workers = m.workersOffered ?? 1;
-      const rate    = pro?.hourlyRate ?? null;
+      const rate    = rateFor(pro, trade);
       return {
-        tradeNeeded:  m.tradeName || slot?.name || pro?.professionality || null,
+        tradeNeeded:  trade || slot?.name || null,
         hoursPerWorker: hours,
         estimatedPay: rate && hours ? parseFloat((workers * rate * hours).toFixed(2)) : null,
         // Direct request: only the project's photo, type and "City · ZIP"
@@ -525,7 +589,7 @@ export async function getMessages(req, res, next) {
         ...(m.site && {
           site: siteForTrade(m.site, {
             booked:       booked.has(String(m.site._id)),
-            ownTradeName: m.tradeName || pro?.professionality,
+            ownTradeName: bookedTradeName(pro, m.tradeName),
           }),
         }),
       })),
@@ -554,7 +618,7 @@ export async function getScheduleBookings(req, res, next) {
         .populate('site', 'name address zip city type')
         .select('site contractor requestedDate workersOffered totalHours status tradeName type')
         .lean(),
-      TradePro.findById(req.userId).select('professionality').lean(),
+      TradePro.findById(req.userId).select('professionality trades hourlyRate').lean(),
     ]);
 
     // approveMessage() always spawns a 'worker_offer' successor the moment an
@@ -569,7 +633,7 @@ export async function getScheduleBookings(req, res, next) {
     for (const m of messages) {
       // A request saved without a trade name is for the pro's own trade — the
       // same name approveMessage() puts on the worker offer that follows it.
-      const tradeKey = (m.tradeName || trade?.professionality || '').toLowerCase();
+      const tradeKey = bookedTradeName(trade, m.tradeName).toLowerCase();
       const key = `${m.site?._id ?? `direct:${m.contractor}`}_${m.requestedDate}_${tradeKey}`;
       const existing = bestByKey.get(key);
       if (!existing || (rank[m.type] ?? 0) > (rank[existing.type] ?? 0)) {
@@ -584,16 +648,17 @@ export async function getScheduleBookings(req, res, next) {
     // SweetAlert2 never fires for site-based clock lines.
     const siteIds = [...new Set([...bestByKey.values()].filter(m => m.site?._id).map(m => String(m.site._id)))];
     const siteHoursMap = {};
-    if (siteIds.length && trade?.professionality) {
+    // keyed by project AND trade — a pro may work two of their trades on one project
+    const hoursKey = (siteId, tradeName) => `${siteId}:${String(tradeName ?? '').toLowerCase()}`;
+    if (siteIds.length && proTrades(trade).length) {
       const sites = await Site.find(
         { _id: { $in: siteIds } },
         { 'tradesNeeded.name': 1, 'tradesNeeded.totalHours': 1 }
       ).lean();
       for (const site of sites) {
-        const entry = site.tradesNeeded?.find(
-          t => t.name?.toLowerCase() === trade.professionality.toLowerCase()
-        );
-        if (entry) siteHoursMap[String(site._id)] = entry.totalHours ?? null;
+        for (const entry of site.tradesNeeded ?? []) {
+          if (offersTrade(trade, entry.name)) siteHoursMap[hoursKey(site._id, entry.name)] = entry.totalHours ?? null;
+        }
       }
     }
 
@@ -613,7 +678,8 @@ export async function getScheduleBookings(req, res, next) {
         siteAddress:  reveal ? (m.site.address || '') : '',
         contractorId: m.contractor ? String(m.contractor) : null,
         workers:      m.workersOffered ?? 1,
-        totalHours:   siteId ? (siteHoursMap[siteId] ?? null) : (m.totalHours ?? null),
+        totalHours:   siteId ? (siteHoursMap[hoursKey(siteId, bookedTradeName(trade, m.tradeName))] ?? null) : (m.totalHours ?? null),
+        tradeName:    bookedTradeName(trade, m.tradeName),
         status:       ['accepted', 'approved'].includes(m.status) ? 'booked' : 'pending',
       };
     });
@@ -642,13 +708,25 @@ export async function approveMessage(req, res, next) {
       return res.status(409).json({ code: 'request_closed', message: 'This request is no longer open.' });
     }
 
-    const pro = await TradePro.findById(req.userId).select('professionality hourlyRate fullName');
+    const pro = await TradePro.findById(req.userId).select('professionality hourlyRate fullName trades');
 
     // No hourly rate → the deposit (workers × rate × hours) can never be
     // calculated. Saying yes anyway led to a dead end: the contractor could not
     // confirm the booking, was never asked for a deposit, and the trade pro —
     // the only one who can fix it — was never told. Stop here and say so.
-    if (!validHourlyRate(pro?.hourlyRate)) {
+    // The trade asked for (the pro may offer several) and their rate for it
+    const tradeName = bookedTradeName(pro, msg.tradeName);
+    const proRate   = rateFor(pro, tradeName);
+    // Asked for a trade that is not in the pro's list (it was taken off after
+    // the request): "set your hourly rate" was the wrong thing to say.
+    if (msg.tradeName && !offersTrade(pro, msg.tradeName)) {
+      return res.status(409).json({
+        code:      'trade_not_offered',
+        tradeName: String(msg.tradeName),
+        message:   `This request is for ${msg.tradeName}, which is not in your trades. Add ${msg.tradeName} with its hourly rate in Trade Info to approve it, or decline the request.`,
+      });
+    }
+    if (!proRate) {
       return res.status(409).json({ code: 'no_hourly_rate', message: NO_OWN_RATE_MESSAGE });
     }
 
@@ -656,7 +734,6 @@ export async function approveMessage(req, res, next) {
     const workersRequested = msg.workersOffered ?? 1;
 
     // Find the relevant trade slot for context
-    const tradeName = msg.tradeName || pro?.professionality || '';
     const tradeSlot = msg.site?.tradesNeeded?.find(
       (t) => t.name?.toLowerCase() === tradeName.toLowerCase()
     );
@@ -684,13 +761,15 @@ export async function approveMessage(req, res, next) {
     if (msg.site) {
       // Site-linked flow — push booking and notify contractor
       await TradePro.findByIdAndUpdate(req.userId, {
-        $pull: { bookings: { siteId: msg.site._id } },
+        // only this trade's booking — the pro may also be booked there for another trade
+        $pull: { bookings: { siteId: msg.site._id, tradeName: { $in: [tradeName, null, ''] } } },
       });
       await TradePro.findByIdAndUpdate(req.userId, {
         $push: { bookings: {
           siteId:       msg.site._id,
           siteName:     msg.site.name,
           siteAddress:  msg.site.address,
+          tradeName:    tradeName || null,
           booking_date: msg.requestedDate,
           dates:        [msg.requestedDate],
           status:       'booked',
@@ -710,13 +789,14 @@ export async function approveMessage(req, res, next) {
         type:          'worker_offer',
         senderType:    'trade',
       });
-      console.log(`[approveMessage] worker_offer created — ${pro?.professionality} offering ${workersOffered} workers for "${msg.site.name}"`);
+      console.log(`[approveMessage] worker_offer created — ${tradeName} offering ${workersOffered} workers for "${msg.site.name}"`);
     } else {
       // Direct search — no site, but still mark the date in trade's calendar and notify contractor
       await TradePro.findByIdAndUpdate(req.userId, {
         $push: { bookings: {
           siteId:       null,
           contractorId: msg.contractor?._id ?? msg.contractor ?? null,
+          tradeName:    tradeName || null,
           siteName:     msg.contractor?.companyName || tradeName || 'Direct Request',
           siteAddress:  '',
           booking_date: msg.requestedDate,
@@ -737,7 +817,7 @@ export async function approveMessage(req, res, next) {
       // they asked, the contractor confirms the new rate first. (A request
       // from before the rate was kept has nothing to compare with, so it is
       // confirmed by the contractor too.)
-      const sameRate = msg.rateAtRequest != null && Number(msg.rateAtRequest) === Number(pro.hourlyRate);
+      const sameRate = msg.rateAtRequest != null && Number(msg.rateAtRequest) === Number(proRate);
       const agreed   = workersOffered === workersRequested && validJobHours(msg.totalHours) && sameRate;
       offer = await Message.create({
         tradePro:      req.userId,
@@ -749,11 +829,11 @@ export async function approveMessage(req, res, next) {
         totalHours:    msg.totalHours ?? null,
         rateAtRequest: msg.rateAtRequest ?? null,
         status:        agreed ? 'approved' : 'pending',
-        min_deposit:   agreed ? depositAmount({ workers: workersOffered, rate: pro.hourlyRate, hours: msg.totalHours }) : null,
+        min_deposit:   agreed ? depositAmount({ workers: workersOffered, rate: proRate, hours: msg.totalHours }) : null,
         type:          'worker_offer',
         senderType:    'trade',
       });
-      console.log(`[approveMessage] direct-search worker_offer created (${offer.status}) — ${pro?.professionality} offering ${workersOffered} workers on ${msg.requestedDate}`);
+      console.log(`[approveMessage] direct-search worker_offer created (${offer.status}) — ${tradeName} offering ${workersOffered} workers on ${msg.requestedDate}`);
     }
 
     // Tell the contractor what happens next (pay the deposit / confirm the
@@ -763,7 +843,7 @@ export async function approveMessage(req, res, next) {
     });
 
     // rateChanged: the booking waits for the contractor because of the new rate
-    res.json({ ok: true, nextStep: bookingStep(offer), rateChanged: !!rateChange(offer, pro.hourlyRate) });
+    res.json({ ok: true, nextStep: bookingStep(offer), rateChanged: !!rateChange(offer, proRate) });
   } catch (err) {
     next(err);
   }
@@ -773,21 +853,32 @@ export async function approveMessage(req, res, next) {
 // Trade pro requests a new date for an existing booking — sends pending message to contractor
 export async function requestReschedule(req, res, next) {
   try {
-    const { siteId, newDate } = req.body;
+    const { siteId, newDate, tradeName: movedTrade } = req.body;
     if (!siteId || !newDate) return res.status(400).json({ message: 'siteId and newDate required' });
 
-    const pro = await TradePro.findById(req.userId).select('fullName professionality busyDays bookings');
+    const pro = await TradePro.findById(req.userId).select('fullName professionality busyDays bookings trades hourlyRate');
     if (!pro) return res.status(404).json({ message: 'Trade pro not found' });
 
-    // Availability check — new date must not already be busy or booked
-    const isBusy   = pro.busyDays?.includes(newDate);
-    const isBooked = pro.bookings?.some(b => b.dates?.includes(newDate));
-    if (isBusy || isBooked) {
+    const site = await Site.findById(siteId).select('contractor name address zip city type tradesNeeded');
+    if (!site) return res.status(404).json({ message: 'Site not found' });
+
+    // Which of the pro's trades this booking is: the one the app names (a pro
+    // can hold two jobs on a project — the request used to be saved for the
+    // first slot found, so rescheduling the Electrician job moved the Painter
+    // one), else the slot they fill on the project
+    const sameName = (t) => String(t.name ?? '').toLowerCase() === String(movedTrade ?? '').trim().toLowerCase();
+    const mySlot = (movedTrade && site.tradesNeeded?.find((t) => sameName(t) && offersTrade(pro, t.name)))
+      || (site.tradesNeeded?.find((t) => String(t.tradeProId) === String(req.userId) && offersTrade(pro, t.name))
+      ?? site.tradesNeeded?.find((t) => offersTrade(pro, t.name)));
+    const myTrade = mySlot?.name ?? primaryTrade(pro)?.name ?? '';
+
+    // Availability check — the new date must not be a busy day, and must be
+    // open for THIS trade (a day booked for the pro's other trade is fine)
+    const isBusy = pro.busyDays?.includes(newDate);
+    const isOpen = dayOpenForTrade(await bookedTradesByDay(pro), newDate, myTrade);
+    if (isBusy || !isOpen) {
       return res.status(409).json({ notAvailable: true });
     }
-
-    const site = await Site.findById(siteId).select('contractor name address zip city type');
-    if (!site) return res.status(404).json({ message: 'Site not found' });
 
     // Create a reschedule request message to the contractor
     await Message.create({
@@ -795,6 +886,7 @@ export async function requestReschedule(req, res, next) {
       site:          siteId,
       contractor:    site.contractor,
       requestedDate: newDate,
+      tradeName:     myTrade,
       status:        'pending',
       senderType:    'trade',
       type:          'reschedule',
@@ -813,21 +905,30 @@ export async function requestReschedule(req, res, next) {
 // Trade pro removes a booking and resets the site's assignment
 export async function removeBooking(req, res, next) {
   try {
-    const { siteId } = req.body;
+    const { siteId, tradeName } = req.body;
     if (!siteId) return res.status(400).json({ message: 'siteId required' });
 
-    const pro = await TradePro.findById(req.userId).select('professionality');
+    const pro = await TradePro.findById(req.userId).select('professionality trades hourlyRate');
     if (!pro) return res.status(404).json({ message: 'Trade pro not found' });
 
-    // Remove all bookings for this site from the trade pro
+    // The job the app names — ONE of the pro's trades on this project. (A pro
+    // can hold two jobs there: removing one used to remove both, and freed
+    // only one of the two slots.) An older app names none: every job, as before.
+    const trade = tradeName ? bookedTradeName(pro, String(tradeName).trim()) : null;
+    const thisTrade = trade ? exactCaseInsensitive(trade) : null;
+
     await TradePro.findByIdAndUpdate(req.userId, {
-      $pull: { bookings: { siteId: siteId } },
+      $pull: { bookings: { siteId: siteId, ...(thisTrade && { tradeName: { $in: [thisTrade, null, ''] } }) } },
     });
 
-    // Reset assignment on site's tradesNeeded entry
+    // Reset the assignment of that slot (or of every slot this pro fills)
     await Site.updateOne(
-      { _id: siteId, 'tradesNeeded.tradeProId': req.userId },
-      { $set: { 'tradesNeeded.$.assigned': false, 'tradesNeeded.$.tradeProId': null } }
+      { _id: siteId },
+      { $set: { 'tradesNeeded.$[slot].assigned': false, 'tradesNeeded.$[slot].tradeProId': null } },
+      { arrayFilters: [{
+        'slot.tradeProId': new mongoose.Types.ObjectId(String(req.userId)),
+        ...(trade && { 'slot.name': { $regex: thisTrade.source, $options: 'i' } }),
+      }] }
     );
 
     res.json({ ok: true });
@@ -839,7 +940,7 @@ export async function removeBooking(req, res, next) {
 // GET /api/trade/find-jobs?distance=25&unit=mi
 export async function findJobs(req, res, next) {
   try {
-    const pro = await TradePro.findById(req.userId).select('professionality location hourlyRate bookings');
+    const pro = await TradePro.findById(req.userId).select('professionality location hourlyRate bookings trades');
     if (!pro) return res.status(404).json({ message: 'Trade pro not found' });
 
     let [lng, lat] = pro.location?.coordinates ?? [0, 0];
@@ -861,22 +962,44 @@ export async function findJobs(req, res, next) {
     // The user's own calendar day (see utils/dateKeys.js clientToday)
     const today = clientToday(req.query.today);
 
-    const professionality = pro.professionality;
+    // A pro may offer several trades (utils/tradeList.js): jobs for all of them,
+    // or only one when the search asks for it (?trade=Painter)
+    const allMine = proTrades(pro);
+    const wanted  = req.query.trade ? allMine.filter((t) => t.name.toLowerCase() === String(req.query.trade).toLowerCase()) : allMine;
+    if (!wanted.length) return res.json({ results: [], professionality: tradeNames(pro).join(', '), trades: allMine, hourlyRate: primaryTrade(pro)?.hourlyRate ?? null });
+    const myNames  = wanted.map((t) => t.name.toLowerCase());
+    const nameIn   = { $in: wanted.map((t) => exactCaseInsensitive(t.name)) };
+    const isMine   = (slotName) => myNames.includes(String(slotName ?? '').toLowerCase());
+    const professionality = wanted.map((t) => t.name).join(', ');   // for the log
 
     // ── Build exclusion sets from confirmed bookings (status:'booked') ────────
-    // bookedSiteIds : sites this trade is already working on → hide entirely
-    // bookedDates   : confirmed dates → hide any site whose requiredDate clashes
+    // bookedOnSite : project → the trades this pro already works there ('*' =
+    //                unknown, an old booking) → those slots are hidden; a slot of
+    //                ANOTHER of their trades on the same project is still shown
+    // bookedTrades : day → trades booked that day → a slot of the same trade on
+    //                a booked day is hidden (another trade that day is fine)
     const confirmedBookings = (pro.bookings ?? []).filter(b => b.status === 'booked');
-    const bookedSiteIds = new Set(confirmedBookings.filter(b => b.siteId).map(b => String(b.siteId)));
-    const bookedDates   = new Set(confirmedBookings.flatMap(b => b.dates ?? []));
+    const bookedOnSite = new Map();
+    const markSite = (siteId, trade) => {
+      if (!siteId) return;
+      const k = String(siteId);
+      if (!bookedOnSite.has(k)) bookedOnSite.set(k, new Set());
+      bookedOnSite.get(k).add(trade ? String(trade).toLowerCase() : '*');
+    };
+    for (const b of confirmedBookings) markSite(b.siteId, b.tradeName);
+    const bookedTrades  = await bookedTradesByDay({ _id: pro._id, trades: pro.trades, professionality: pro.professionality, bookings: confirmedBookings });
 
-    // Also exclude sites where the trade already has an accepted application
-    const acceptedSiteIds = await Message.find({
+    // Also exclude the slots the pro already has an accepted application for
+    const accepted = await Message.find({
       tradePro: req.userId,
       type:     'application',
       status:   'accepted',
-    }).distinct('site');
-    acceptedSiteIds.forEach(id => bookedSiteIds.add(String(id)));
+    }).select('site tradeName').lean();
+    for (const a of accepted) markSite(a.site, a.tradeName);
+    const workingThere = (siteId, slotName) => {
+      const s = bookedOnSite.get(String(siteId));
+      return !!s && (s.has('*') || s.has(String(slotName).toLowerCase()));
+    };
 
     // Geocode any active sites that still have placeholder [0,0] coordinates
     const ungeocoded = await Site.find({
@@ -884,7 +1007,7 @@ export async function findJobs(req, res, next) {
       'location.coordinates': [0, 0],
       tradesNeeded: {
         $elemMatch: {
-          name:     exactCaseInsensitive(professionality),
+          name:     nameIn,
           assigned: false,
         },
       },
@@ -915,7 +1038,7 @@ export async function findJobs(req, res, next) {
             ...(siteType && { type: siteType }),
             tradesNeeded: {
               $elemMatch: {
-                name:     exactCaseInsensitive(professionality),
+                name:     nameIn,
                 assigned: false,
               },
             },
@@ -947,30 +1070,35 @@ export async function findJobs(req, res, next) {
     const sites = await Site.aggregate(pipeline);
     console.log(`[findJobs] pro=${req.userId} trade="${professionality}" lat=${lat} lng=${lng} dist=${meters}m → ${sites.length} site(s) found`);
 
-    const filtered = sites.filter(site => {
-      if (bookedSiteIds.has(String(site._id))) return false;
-      const tradeEntry = site.tradesNeeded?.find(
-        (t) => t.name.toLowerCase() === professionality.toLowerCase()
-      );
-      if (tradeEntry?.requiredDate && bookedDates.has(tradeEntry.requiredDate)) return false;
-      // Jobs whose date has already passed are no longer relevant
-      if (isPastDate(tradeEntry?.requiredDate, undefined, today)) return false;
-
+    // One job = one open slot of one of the pro's trades on a project. A project
+    // that needs two of their trades gives two jobs.
+    const jobs = [];
+    for (const site of sites) {
       // Optional minimum contractor grade — mirrors the contractor-side trade
       // rating filter: graded contractors must meet the bar, while ungraded ones
       // (avgGrade null/absent) are always kept so new contractors aren't buried.
       if (minGrade > 0) {
         const avg = site.contractorInfo?.avgGrade;
-        if (avg != null && avg < minGrade) return false;
+        if (avg != null && avg < minGrade) continue;
       }
-      return true;
-    });
+      for (const slot of site.tradesNeeded ?? []) {
+        if (!isMine(slot.name) || slot.assigned) continue;
+        if (workingThere(site._id, slot.name)) continue;
+        // a day booked for ANOTHER of the pro's trades is still open for this one
+        if (slot.requiredDate && !dayOpenForTrade(bookedTrades, slot.requiredDate, slot.name)) continue;
+        // Jobs whose date has already passed are no longer relevant
+        if (isPastDate(slot.requiredDate, undefined, today)) continue;
+        jobs.push({ site, slot });
+      }
+    }
 
     // The hourly "any new job for my last search?" check (client: SearchWatcher)
     // only needs to know WHICH jobs match now — not their details.
     if (req.query.watch) {
-      return res.json({ ids: filtered.map((s) => String(s._id)), total: filtered.length });
+      const ids = [...new Set(jobs.map((j) => String(j.site._id)))];
+      return res.json({ ids, total: ids.length });
     }
+    const filtered = [...new Map(jobs.map((j) => [String(j.site._id), j.site])).values()];
 
     // Attach deposit status per site+trade from payment messages
     const filteredSiteIds = filtered.map(s => s._id);
@@ -981,10 +1109,7 @@ export async function findJobs(req, res, next) {
     }).select('site tradeName min_deposit').lean();
     const depositMap = new Map(depositMsgs.map(m => [`${m.site}::${m.tradeName}`, m.min_deposit ?? null]));
 
-    const results = filtered.map((site) => {
-      const trade = site.tradesNeeded.find(
-        (t) => t.name.toLowerCase() === professionality.toLowerCase() && !t.assigned
-      );
+    const results = jobs.map(({ site, slot: trade }) => {
       const depositKey    = trade ? `${site._id}::${trade.name}` : null;
       const depositHeld   = depositKey ? depositMap.has(depositKey) : false;
       const depositAmount = depositKey ? (depositMap.get(depositKey) ?? null) : null;
@@ -997,6 +1122,9 @@ export async function findJobs(req, res, next) {
         photo:          site.photo,
         distanceMeters: site.distanceMeters,
         tradeEntry:     trade ? { ...trade, depositHeld, depositAmount } : null,
+        // which of the pro's trades this job is, and their rate for it
+        tradeName:      trade.name,
+        hourlyRate:     rateFor(pro, trade.name),
         // Every trade slot on the project — shown on the job details page
         projectTrades:  (site.tradesNeeded ?? []).map((t) => ({ name: t.name, assigned: !!t.assigned })),
         contractorId:         site.contractorInfo?._id || null,
@@ -1009,7 +1137,12 @@ export async function findJobs(req, res, next) {
     // Sort by contractor avgGrade descending — highest-rated contractors first
     results.sort((a, b) => (b.contractorAvgGrade ?? 0) - (a.contractorAvgGrade ?? 0));
 
-    res.json({ results, professionality, hourlyRate: pro.hourlyRate ?? null });
+    res.json({
+      results,
+      professionality: tradeNames(pro).join(', '),
+      trades:          allMine,
+      hourlyRate:      primaryTrade(pro)?.hourlyRate ?? null,   // main trade — each job carries its own
+    });
   } catch (err) {
     next(err);
   }
@@ -1019,20 +1152,23 @@ export async function findJobs(req, res, next) {
 export async function applyToJob(req, res, next) {
   try {
     const { siteId } = req.params;
-    const { lang = 'en', date, workers_no } = req.body;
+    const { lang = 'en', date, workers_no, tradeName: askedTrade } = req.body;
     const today = clientToday(req.body?.today);   // the user's own calendar day
 
     const [pro, site] = await Promise.all([
-      TradePro.findById(req.userId).select('fullName professionality photo hourlyRate email'),
+      TradePro.findById(req.userId).select('fullName professionality photo hourlyRate email trades'),
       Site.findById(siteId).populate('contractor', 'companyName email'),
     ]);
     if (!pro)  return res.status(404).json({ message: 'Trade pro not found' });
     if (!site) return res.status(404).json({ message: 'Site not found' });
 
+    // The slot applied for: the trade named in the request, if the pro offers
+    // it — otherwise the first open slot of any of the pro's trades
     // Block only if the position is already filled (assigned:true in site)
-    const tradeEntry = site.tradesNeeded?.find(
-      (t) => t.name.toLowerCase() === pro.professionality.toLowerCase()
-    );
+    const slotsOfMine = (site.tradesNeeded ?? []).filter((t) => offersTrade(pro, t.name));
+    const tradeEntry = askedTrade
+      ? slotsOfMine.find((t) => t.name.toLowerCase() === String(askedTrade).toLowerCase())
+      : (slotsOfMine.find((t) => !t.assigned) ?? slotsOfMine[0]);
     if (!tradeEntry || tradeEntry.assigned) {
       // Never the real name here — this answers ANY trade pro, booked or not.
       return res.status(409).json({ assigned: true, siteName: siteLocationLabel(site) });
@@ -1056,7 +1192,7 @@ export async function applyToJob(req, res, next) {
 
     if (workersNeeded > 0) {
       const totalClaimed = await getWorkersCommitted(
-        siteId, pro.professionality, ['accepted', 'approved', 'pending'], req.userId
+        siteId, tradeEntry.name, ['accepted', 'approved', 'pending'], req.userId
       );
       const workersLeft = Math.max(0, workersNeeded - totalClaimed);
 
@@ -1070,14 +1206,21 @@ export async function applyToJob(req, res, next) {
 
     // Upsert: single Message record with type:'application' replaces the old
     // Application collection — one document tracks the whole flow.
+    // (An application saved before applications carried their trade was for
+    // the pro's main trade — it is taken over, not doubled.)
+    const isMainTrade = String(primaryTrade(pro)?.name ?? '').toLowerCase() === String(tradeEntry.name).toLowerCase();
+    const mine = await Message.findOne({ tradePro: req.userId, site: siteId, type: 'application', tradeName: exactCaseInsensitive(tradeEntry.name) }).select('_id').lean()
+      ?? (isMainTrade
+        ? await Message.findOne({ tradePro: req.userId, site: siteId, type: 'application', tradeName: { $in: [null, ''] } }).select('_id').lean()
+        : null);
     await Message.findOneAndUpdate(
-      { tradePro: req.userId, site: siteId, type: 'application' },
+      mine ? { _id: mine._id } : { tradePro: req.userId, site: siteId, type: 'application', tradeName: exactCaseInsensitive(tradeEntry.name) },
       { $set: {
           contractor:    site.contractor._id,
           requestedDate: date || '',
           status:        'pending',
           senderType:    'trade',
-          tradeName:     pro.professionality,
+          tradeName:     tradeEntry.name,
           workersOffered,
         }
       },
@@ -1090,10 +1233,10 @@ export async function applyToJob(req, res, next) {
         ? computeWorkingRange(date, tradeEntry.totalHours)
         : [date];
       await TradePro.findByIdAndUpdate(req.userId, {
-        $pull: { bookings: { siteId: site._id, status: 'order' } },
+        $pull: { bookings: { siteId: site._id, status: 'order', tradeName: { $in: [tradeEntry.name, null, ''] } } },
       });
       await TradePro.findByIdAndUpdate(req.userId, {
-        $push: { bookings: { siteId: site._id, siteName: site.name, siteAddress: site.address, booking_date: date, dates, status: 'order' } },
+        $push: { bookings: { siteId: site._id, siteName: site.name, siteAddress: site.address, tradeName: tradeEntry.name, booking_date: date, dates, status: 'order' } },
       });
     }
 
@@ -1211,13 +1354,25 @@ export async function getMyOrders(req, res, next) {
 export async function getApprovedOrderDates(req, res, next) {
   try {
     const orders = await WorkHoursOrder.find({ trade_id: req.userId, status: 'approved' })
-      .select('date site_id')
+      .select('date site_id trade_professionality')
       .lean();
-    // Return as an array of { date, siteId } — small payload, fast to parse on client
-    res.json({ orders: orders.map(o => ({ date: o.date, siteId: String(o.site_id) })) });
+    // Return as an array of { date, siteId, tradeName } — small payload, fast to parse on client
+    res.json({ orders: orders.map(o => ({ date: o.date, siteId: String(o.site_id), tradeName: o.trade_professionality ?? null })) });
   } catch (err) {
     next(err);
   }
+}
+
+/**
+ * Where one job's hours stand: 'approved' (paid — a work order exists),
+ * 'pending' (submitted, waiting for the contractor), or null (not sent yet).
+ * One job = this pro + project (or, Quick Search, contractor) + day + trade.
+ * Hours sent before logs recorded their trade count for every trade that day.
+ */
+async function workLogState({ proId, siteId = null, contractorId = null, date, trade = null, pro = null }) {
+  const job = { proId, siteId, contractorId, date, trade, pro };
+  if (await approvedOrderForJob(job)) return 'approved';
+  return (await pendingRequestForJob(job)) ? 'pending' : null;
 }
 
 // GET /api/trade/work-log/check?siteId=...&date=...
@@ -1226,20 +1381,14 @@ export async function getApprovedOrderDates(req, res, next) {
 // clock icon so a trade cannot submit duplicate hours for the same day.
 export async function checkWorkLog(req, res, next) {
   try {
-    const { siteId, date } = req.query;
-    if (!siteId || !date) {
-      return res.status(400).json({ message: 'siteId and date are required' });
+    // A project job by its project; a Quick Search job by its contractor.
+    // Per trade: the pro may have two of their trades there that day.
+    const { siteId, contractorId, date, tradeName } = req.query;
+    if ((!siteId && !contractorId) || !date) {
+      return res.status(400).json({ message: 'siteId (or contractorId) and date are required' });
     }
-
-    const existing = await Message.findOne({
-      tradePro:      req.userId,
-      site:          siteId,
-      requestedDate: date,
-      type:          'payment',
-      status:        'pending',
-    }).lean();
-
-    res.json({ hasPending: !!existing });
+    const state = await workLogState({ proId: req.userId, siteId: siteId || null, contractorId: contractorId || null, date, trade: tradeName || null });
+    res.json({ hasPending: state === 'pending', approved: state === 'approved' });
   } catch (err) {
     next(err);
   }
@@ -1255,7 +1404,7 @@ export async function checkWorkLog(req, res, next) {
 // contractorId for a direct/quick-search booking (siteId omitted → site:null).
 export async function getDepositStatus(req, res, next) {
   try {
-    const { siteId, contractorId, date } = req.query;
+    const { siteId, contractorId, date, tradeName } = req.query;
     if (!date || (!siteId && !contractorId)) {
       return res.status(400).json({ message: 'date and (siteId or contractorId) are required' });
     }
@@ -1268,6 +1417,8 @@ export async function getDepositStatus(req, res, next) {
     };
     if (siteId) query.site = siteId;
     else        { query.site = null; query.contractor = contractorId; }
+    // this trade's deposit (the pro may have two jobs with this contractor that day)
+    if (tradeName) query.tradeName = { $in: [exactCaseInsensitive(String(tradeName)), null, ''] };
 
     const existing = await Message.findOne(query).lean();
 
@@ -1309,7 +1460,7 @@ export async function getDepositedRequests(req, res, next) {
 // as a clean approved-only billing ledger.
 export async function submitWorkLog(req, res, next) {
   try {
-    const { siteId, contractorId, date, totalSeconds, workers_no } = req.body;
+    const { siteId, contractorId, date, totalSeconds, workers_no, tradeName: loggedTrade } = req.body;
     console.log(`[submitWorkLog] siteId=${siteId||'(none)'} contractorId=${contractorId||'(none)'} date=${date} totalSeconds=${totalSeconds} workers_no=${workers_no}`);
 
     if (!date || totalSeconds == null) {
@@ -1342,34 +1493,114 @@ export async function submitWorkLog(req, res, next) {
       return res.status(400).json({ message: 'siteId or contractorId is required' });
     }
 
-    const pro = await TradePro.findById(req.userId).select('hourlyRate').lean();
+    const pro = await TradePro.findById(req.userId).select('hourlyRate trades professionality bookings').lean();
     if (!pro)  return res.status(404).json({ message: 'Trade pro not found' });
 
+    // ── Hours are for a job the pro is BOOKED for ───────────────────────────
+    // Nothing was checked here: hours could be sent to any contractor or
+    // project, for any day, for a trade the pro was not booked as (an
+    // Electrician booking at $20 logged as Painter at $80), with any number of
+    // workers. Each such request then waited for the contractor's approval.
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date))) {
+      return res.status(400).json({ code: 'date_invalid', message: 'The work date is not valid.' });
+    }
+    if (totalSec > 24 * 3600) {
+      return res.status(400).json({ code: 'hours_invalid', message: 'One day cannot have more than 24 work hours.' });
+    }
+    const booked = await bookingsOn(pro, { siteId: siteId || null, contractorId: contractorDoc._id, date });
+    if (!booked.length) {
+      return res.status(409).json({ code: 'no_booking', message: 'You have no confirmed booking for this job on this day, so hours cannot be sent for it.' });
+    }
+    // The job the hours are for: the trade the app names, else the day's booking
+    const forTrade = (b) => !b.tradeName || !loggedTrade || b.tradeName.toLowerCase() === String(loggedTrade).trim().toLowerCase();
+    const myBookings = booked.filter(forTrade);
+    if (loggedTrade && !myBookings.length) {
+      return res.status(409).json({
+        code:      'not_booked_for_trade',
+        tradeName: String(loggedTrade),
+        message:   `You are not booked as ${loggedTrade} for this job on this day (booked as ${booked.map((b) => b.tradeName).filter(Boolean).join(', ')}).`,
+      });
+    }
+    // Workers: never more than were booked for the job
+    const bookedWorkers = Math.max(0, ...myBookings.map((b) => b.workers ?? 0)) || null;
+
+    // The trade this job was booked for, and the pro's rate for it. The app
+    // says which (a pro may have two jobs, two trades, with one contractor on
+    // one day); an older app → read it from the booking.
+    let trade = (loggedTrade && offersTrade(pro, loggedTrade))
+      ? bookedTradeName(pro, loggedTrade)
+      : await tradeOfBooking(pro, { siteId: siteId || null, contractorId: contractorDoc._id, date });
+    // An older app names no trade. With two jobs that day it always got the
+    // same one, so the second job's hours were refused as "already sent":
+    // take the first job of the day that has no hours yet.
+    if (!loggedTrade) {
+      const named = booked.map((b) => b.tradeName).filter(Boolean);
+      if (named.length > 1) {
+        for (const name of named) {
+          const state = await workLogState({ proId: req.userId, siteId: siteId || null, contractorId: contractorDoc._id, date, trade: name, pro });
+          if (!state) { trade = name; break; }
+        }
+      }
+    }
     const actual_hours  = parseFloat((totalSec / 3600).toFixed(2));
-    const hourly_rate   = pro.hourlyRate ?? null;
-    const workers_count = (Number.isFinite(Number(workers_no)) && Number(workers_no) > 0)
-      ? Number(workers_no)
+    const hourly_rate   = rateFor(pro, trade);
+    // No rate for this job's trade (the trade was taken off the pro's list, or
+    // its rate is missing): the hours used to be saved as $0, approved as $0,
+    // and could not be sent again. Nothing is saved until there is a rate.
+    if (hourly_rate == null) {
+      const name = trade || 'this trade';
+      return res.status(409).json({
+        code:      'no_rate_for_trade',
+        tradeName: trade || null,
+        message:   offersTrade(pro, trade)
+          ? `Set your hourly rate for ${name} in Trade Info, then send the hours again.`
+          : `This job was booked as ${name}, which is no longer in your trades. Add ${name} with its hourly rate in Trade Info, then send the hours again.`,
+      });
+    }
+    const askedWorkers  = (Number.isFinite(Number(workers_no)) && Number(workers_no) > 0)
+      ? Math.floor(Number(workers_no)) || 1
       : 1;
+    const workers_count = bookedWorkers ? Math.min(askedWorkers, bookedWorkers) : askedWorkers;
     // order_sum = hours × rate × workers (covers the full team cost)
     const order_sum = parseFloat((actual_hours * (hourly_rate ?? 0) * workers_count).toFixed(2));
 
-    // Store as a pending payment message — contractor will approve/reject from their dashboard.
-    // The snapshot (hours / rate / sum) is JSON-encoded in the text field so the
-    // data is preserved until the contractor acts. type='payment', status drives the colour.
-    const workLog = await Message.create({
-      tradePro:      req.userId,
-      site:          siteId || null,
-      contractor:    contractorDoc._id,
-      requestedDate: date,
-      text:          JSON.stringify({ actual_hours, hourly_rate, workers_no: workers_count, order_sum }),
-      status:        'pending',
-      type:          'payment',
-      senderType:    'trade',
+    // "Is there a log for this job?" and "save the log" run as ONE step per
+    // trade pro: two requests at the same moment (two tabs, a retry) used to
+    // both pass the check and both save a log — two requests for one job.
+    const saved = await withWorkLogLock(req.userId, async () => {
+      // Hours for this job were already sent (and not rejected) or already paid:
+      // a second log would be paid twice
+      const state = await workLogState({ proId: req.userId, siteId: siteId || null, contractorId: contractorDoc._id, date, trade, pro });
+      if (state) return { state };
+
+      // Store as a pending payment message — contractor will approve/reject from their dashboard.
+      // The snapshot (hours / rate / sum) is JSON-encoded in the text field so the
+      // data is preserved until the contractor acts. type='payment', status drives the colour.
+      const workLog = await Message.create({
+        tradePro:      req.userId,
+        site:          siteId || null,
+        contractor:    contractorDoc._id,
+        requestedDate: date,
+        tradeName:     trade,
+        text:          JSON.stringify({ actual_hours, hourly_rate, workers_no: workers_count, order_sum }),
+        status:        'pending',
+        type:          'payment',
+        senderType:    'trade',
+      });
+      return { workLog };
     });
+    if (saved.state) {
+      return res.status(409).json(saved.state === 'approved'
+        ? { code: 'hours_already_approved', message: 'The hours for this job were already approved and paid.' }
+        : { code: 'hours_already_submitted', message: 'The hours for this job were already sent and are waiting for the contractor.' });
+    }
 
     const contractorName = contractorDoc?.companyName ?? '';
-    res.status(201).json({ workLog, contractorName });
+    res.status(201).json({ workLog: saved.workLog, contractorName });
   } catch (err) {
+    if (err instanceof WorkLogBusyError) {
+      return res.status(409).json({ code: 'hours_in_progress', message: 'Your hours are already being saved. Please wait a moment and check Payment Notices before sending again.' });
+    }
     next(err);
   }
 }
@@ -1462,10 +1693,28 @@ export async function getPaymentApproved(req, res, next) {
 
     const parseSnap = (m) => { try { return JSON.parse(m.text || '{}'); } catch { return {}; } };
 
+    // "Update Order" stayed on a rejected notice after the job was paid, or
+    // while corrected hours were already waiting — it could only end in "already
+    // sent". Each notice now says whether its hours can still be sent again.
+    const me = await TradePro.findById(req.userId).select('trades professionality hourlyRate bookings').lean();
+    const resendState = async (m) => {
+      const job = {
+        proId: req.userId, pro: me, date: m.requestedDate, trade: m.tradeName || null,
+        siteId: m.site?._id ?? m.site ?? null, contractorId: m.contractor?._id ?? m.contractor ?? null,
+      };
+      if (await approvedOrderForJob(job))  return 'paid';
+      if (await pendingRequestForJob(job)) return 'waiting';
+      return null;
+    };
+    const resend = new Map();
+    for (const m of rejectedMsgs) resend.set(String(m._id), await resendState(m));
+
     // Normalize rejected messages into the same shape as order rows
     const rejected = rejectedMsgs.map((m) => {
       const snapshot = parseSnap(m);
       return {
+        // null = the hours can be sent again; 'paid' / 'waiting' = they cannot
+        resend_blocked: resend.get(String(m._id)),
         _id:           m._id,
         _isRejected:   true,
         date:          m.requestedDate,
@@ -1477,6 +1726,7 @@ export async function getPaymentApproved(req, res, next) {
         workers_no:    snapshot.workers_no   ?? 1,
         hourly_rate:   snapshot.hourly_rate  ?? null,
         order_sum:     snapshot.order_sum    ?? 0,
+        tradeName:     m.tradeName || null,   // which of the pro's trades the hours were for
         createdAt:     m.createdAt,
       };
     });
@@ -1494,6 +1744,7 @@ export async function getPaymentApproved(req, res, next) {
         workers_no:    snapshot.workers_no   ?? 1,
         hourly_rate:   snapshot.hourly_rate  ?? null,
         order_sum:     snapshot.order_sum    ?? 0,
+        tradeName:     m.tradeName || null,
         createdAt:     m.createdAt,
       };
     });
@@ -1557,7 +1808,7 @@ export async function getContractorReviews(req, res, next) {
     if (!contractor) return res.status(404).json({ message: 'Contractor not found.' });
 
     const reviews = await TradeGrade.find({ contractor_id: contractorId, grade_type: 'contractor' })
-      .populate('trade_id', 'fullName professionality photo')
+      .populate('trade_id', 'fullName professionality photo trades hourlyRate')
       .populate('site_id',  'name')
       .sort({ createdAt: -1 })
       .lean();
@@ -1580,7 +1831,7 @@ export async function getContractorReviews(req, res, next) {
         edited:      (r.editCount ?? 0) > 0,
         editedAt:    r.editedAt ?? null,
         tradeName:   r.trade_id?.fullName ?? 'Unknown',
-        tradeProfessionality: r.trade_id?.professionality ?? null,
+        tradeProfessionality: r.trade_id ? (tradeNames(r.trade_id).join(', ') || null) : null,
         siteName:    r.site_id?.name ?? null,
       })),
     });

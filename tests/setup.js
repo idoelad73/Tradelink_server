@@ -38,6 +38,8 @@ vi.mock('../utils/cloudinary.js', () => ({
 vi.mock('../utils/geocode.js', () => ({
   geocodeAddress: vi.fn(async () => ({ lat: '40.7128', lng: '-74.0060' })),
   geocodeZip:     vi.fn(async () => ({ lat: '40.6943', lng: '-73.9917' })),
+  // { coords, approximate, unavailable } — the free search's own lookup
+  locateAddress:  vi.fn(async () => ({ coords: { lat: '40.7128', lng: '-74.0060' }, approximate: false, unavailable: false })),
 }));
 
 // PDFKit generation is slow and irrelevant to the assertions — the tests care

@@ -59,7 +59,7 @@ describe('N21 — hourly rate: $1 to $1,000, whole dollars', () => {
   it('sign-up accepts $1 and stores a number', async () => {
     const { res, email } = await register({ hourlyRate: '1' });
     expect(res.status).toBe(201);
-    expect((await TradePro.findOne({ email }).lean()).hourlyRate).toBe(1);
+    expect((await TradePro.findOne({ email }).lean()).trades[0].hourlyRate).toBe(1);
   });
 
   it('Trade Info refuses a rate under $1 or with fractions of a cent, and keeps the old rate', async () => {
@@ -69,11 +69,11 @@ describe('N21 — hourly rate: $1 to $1,000, whole dollars', () => {
       expect(res.status, String(hourlyRate)).toBe(400);
       expect(res.body.message).toMatch(/\$1 and \$1,000/);
     }
-    expect((await TradePro.findById(pro._id).lean()).hourlyRate).toBe(50);
+    expect((await TradePro.findById(pro._id).lean()).trades[0].hourlyRate).toBe(50);
 
     // whole dollars only since the rate became an Int32 (cents: hourlyRateInt32.test.js)
     expect((await saveInfo(pro, { hourlyRate: '75' })).status).toBe(200);
-    expect((await TradePro.findById(pro._id).lean()).hourlyRate).toBe(75);
+    expect((await TradePro.findById(pro._id).lean()).trades[0].hourlyRate).toBe(75);
   });
 
   it('the admin edit follows the same rule', async () => {
@@ -83,7 +83,7 @@ describe('N21 — hourly rate: $1 to $1,000, whole dollars', () => {
     expect(res.status).toBe(400);
     expect(res.body.message).toMatch(/\$1 and \$1,000/);
     expect((await adminEdit(admin, pro, { hourlyRate: 80 })).status).toBe(200);
-    expect((await TradePro.findById(pro._id).lean()).hourlyRate).toBe(80);
+    expect((await TradePro.findById(pro._id).lean()).trades[0].hourlyRate).toBe(80);
   });
 });
 
@@ -108,7 +108,7 @@ describe('N23 — the trade name is checked when saved', () => {
   it('sign-up tidies the spaces of a normal name', async () => {
     const { res, email } = await register({ professionality: '  Mason /  Bricklayer ' });
     expect(res.status).toBe(201);
-    expect((await TradePro.findOne({ email }).lean()).professionality).toBe('Mason / Bricklayer');
+    expect((await TradePro.findOne({ email }).lean()).trades[0].name).toBe('Mason / Bricklayer');
   });
 
   it('Trade Info refuses a pattern and keeps the old trade', async () => {
@@ -118,22 +118,22 @@ describe('N23 — the trade name is checked when saved', () => {
       expect(res.status, JSON.stringify(professionality)).toBe(400);
       expect(res.body.code).toBe('trade_required');
     }
-    expect((await TradePro.findById(pro._id).lean()).professionality).toBe('Painter');
+    expect((await TradePro.findById(pro._id).lean()).trades[0].name).toBe('Painter');
 
     expect((await saveInfo(pro, { professionality: 'Roofer' })).status).toBe(200);
-    expect((await TradePro.findById(pro._id).lean()).professionality).toBe('Roofer');
+    expect((await TradePro.findById(pro._id).lean()).trades[0].name).toBe('Roofer');
   });
 
   it('an old account whose stored trade would not pass can still save its other fields', async () => {
     const pro = await createTradePro({ professionality: 'Painter' });
-    await storeRaw(pro, { professionality: 'Painter (old*)' });
+    await storeRaw(pro, { 'trades.0.name': 'Painter (old*)' });
 
     const res = await saveInfo(pro, { professionality: 'Painter (old*)', phone: '5559999' });
 
     expect(res.status).toBe(200);
     const after = await TradePro.findById(pro._id).lean();
     expect(after.phone).toBe('5559999');
-    expect(after.professionality).toBe('Painter (old*)');
+    expect(after.trades[0].name).toBe('Painter (old*)');
   });
 
   it('the admin edit refuses a pattern too', async () => {
@@ -141,7 +141,7 @@ describe('N23 — the trade name is checked when saved', () => {
     const pro   = await createTradePro({ professionality: 'Painter' });
     expect((await adminEdit(admin, pro, { professionality: '.*' })).status).toBe(400);
     expect((await adminEdit(admin, pro, { professionality: 'Tile Setter' })).status).toBe(200);
-    expect((await TradePro.findById(pro._id).lean()).professionality).toBe('Tile Setter');
+    expect((await TradePro.findById(pro._id).lean()).trades[0].name).toBe('Tile Setter');
   });
 });
 
@@ -151,7 +151,7 @@ describe('N23 — a trade name is matched literally, whatever is stored', () => 
     const pro = await createTradePro({ professionality: 'Painter', location: HERE });
     await createSite(c, { name: 'Needs a painter', location: HERE, tradesNeeded: [slot('Painter')] });
     await createSite(c, { name: 'Needs a roofer',  location: HERE, tradesNeeded: [slot('Roofer')] });
-    await storeRaw(pro, { professionality: '.*' });
+    await storeRaw(pro, { 'trades.0.name': '.*' });
 
     const res = await findJobs(pro);
 
@@ -163,7 +163,7 @@ describe('N23 — a trade name is matched literally, whatever is stored', () => 
     const c   = await createContractor();
     const pro = await createTradePro({ professionality: 'Painter', location: HERE });
     await createSite(c, { location: HERE, tradesNeeded: [slot('Painter')] });
-    await storeRaw(pro, { professionality: '(' });
+    await storeRaw(pro, { 'trades.0.name': '(' });
 
     const res = await findJobs(pro);
 

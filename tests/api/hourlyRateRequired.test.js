@@ -52,7 +52,7 @@ describe('Registration — hourly rate is required', () => {
   it('stores a valid rate as a number', async () => {
     const { res, email } = await register({ hourlyRate: '62' });   // whole dollars — the rate is an Int32
     expect(res.status).toBe(201);
-    expect((await TradePro.findOne({ email }).lean()).hourlyRate).toBe(62);
+    expect((await TradePro.findOne({ email }).lean()).trades[0].hourlyRate).toBe(62);
   });
 });
 
@@ -61,13 +61,13 @@ describe('Trade Info — the rate can be changed but not removed', () => {
     const pro = await createTradePro({ hourlyRate: 50 });
     const res = await request(app).patch('/api/trade/me').set(asTrade(pro)).send({ hourlyRate: '' });
     expect(res.status).toBe(400);
-    expect((await TradePro.findById(pro._id).lean()).hourlyRate).toBe(50);
+    expect((await TradePro.findById(pro._id).lean()).trades[0].hourlyRate).toBe(50);
   });
 
   it('accepts a new rate', async () => {
     const pro = await createTradePro({ hourlyRate: 50 });
     await request(app).patch('/api/trade/me').set(asTrade(pro)).send({ hourlyRate: '75' }).expect(200);
-    expect((await TradePro.findById(pro._id).lean()).hourlyRate).toBe(75);
+    expect((await TradePro.findById(pro._id).lean()).trades[0].hourlyRate).toBe(75);
   });
 });
 
@@ -109,7 +109,7 @@ describe('Bookings already stuck without a deposit amount', () => {
     expect(res.body.pending).toEqual([]);
 
     // The pro adds a rate → the contractor is now asked for the deposit
-    await TradePro.updateOne({ _id: pro._id }, { hourlyRate: 50 });
+    await TradePro.updateOne({ _id: pro._id }, { 'trades.0.hourlyRate': 50 });
     res = await request(app).get('/api/contractor/pending-deposits').set(asContractor(contractor));
     expect(res.body.pending).toHaveLength(1);
     expect(res.body.pending[0]).toMatchObject({ messageId: String(stuck._id), total: 200 });

@@ -89,7 +89,7 @@ describe('Chat — socket handlers are access-checked', () => {
   const fakeSocket = (user) => {
     const handlers = {}; const emitted = []; const joined = [];
     return {
-      userId: String(user._id), userType: user.professionality ? 'trade' : 'contractor',
+      userId: String(user._id), userType: (user.trades?.length || user.professionality) ? 'trade' : 'contractor',
       on: (ev, fn) => { handlers[ev] = fn; },
       emit: (ev, data) => emitted.push({ ev, data }),
       join: (room) => joined.push(room),

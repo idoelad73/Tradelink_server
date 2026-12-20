@@ -274,7 +274,10 @@ describe('N1 — a second trade pro joins after the first deposit was placed', (
     await startDeposit(320);                         // popup opened, then closed
     const abandoned = stripe.ids().at(-1);
 
-    await startDeposit(350);                         // amount differs → a new payment
+    // The booking's deposit changed meanwhile (the hold must equal what the
+    // bookings ask for — fix T31), so the amount differs → a new payment
+    await Message.updateOne({ tradePro: bob._id, type: 'approval' }, { $set: { min_deposit: 350 } });
+    await startDeposit(350);
 
     expect(stripe.get(abandoned).status).toBe('canceled');
     expect(stripe.get(firstPi).status).toBe('requires_capture');
@@ -407,7 +410,10 @@ describe('N6 — the unused part of a deposit goes back when the job is approved
     expect((await recordOf(bob)).deposit_returned).toBe(0);
   });
 
-  it('money that went back is not offered again: later hours for the same job are charged as extra', async () => {
+  // A job is paid once (tests/api/multiTradeFixT1toT5.test.js, T1): a second
+  // hours request for the same pro, project, day and trade used to be approved
+  // and charged to the saved card as "extra". It is refused now.
+  it('money that went back is not offered again: a second request for the same job shows no deposit left, and is refused', async () => {
     await booking(ann, { deposit: 400 });
     await placeDeposit(400);
     await approve(await hours(ann, 6));              // $300 used, $100 released
@@ -417,7 +423,25 @@ describe('N6 — the unused part of a deposit goes back when the job is approved
     expect(page.body.orders).toEqual([]);
     const more = await hours(ann, 2);                // another $100 for the same day
     const list = await request(app).get('/api/contractor/payment-approvals').set(asContractor(contractor));
-    expect(list.body.orders[0]).toMatchObject({ order_sum: 100, min_deposit: 400, deposit_remaining: 0 });
+    expect(list.body.orders[0]).toMatchObject({ order_sum: 100, min_deposit: 400, deposit_remaining: 0, already_paid: true });
+
+    const res = await approve(more);
+
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('hours_already_approved');
+    expect(charges()).toEqual([]);                   // the saved card is not charged
+    expect(stripeMock.paymentIntents.capture).toHaveBeenCalledOnce();   // the hold is not touched again
+  });
+
+  it('money that went back is not offered again: the next day\'s hours on the same deposit are charged as extra', async () => {
+    await booking(ann, { deposit: 400 });
+    await placeDeposit(400);
+    await approve(await hours(ann, 6));              // $300 used, $100 released
+    stripeMock.paymentIntents.create.mockClear();
+
+    const more = await hours(ann, 2, '2026-03-03');  // another $100, the day after
+    const list = await request(app).get('/api/contractor/payment-approvals').set(asContractor(contractor));
+    expect(list.body.orders[0]).toMatchObject({ order_sum: 100, min_deposit: 400, deposit_remaining: 0, already_paid: false });
 
     const res = await approve(more);
 

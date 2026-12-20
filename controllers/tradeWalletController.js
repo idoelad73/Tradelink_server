@@ -513,7 +513,7 @@ async function runPayout(req, res) {
     }
 
     const pro = await TradePro.findById(req.userId)
-      .select('+password fullName email phone address city state zip professionality stripeAccountId').lean();
+      .select('+password fullName email phone address city state zip trades professionality hourlyRate stripeAccountId').lean();
     if (!pro) return res.status(404).json({ message: 'TradePro not found' });
 
     // Keep the hash out of everything below (Stripe helpers, logs)

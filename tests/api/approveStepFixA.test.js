@@ -38,7 +38,7 @@ const pendingDeposits = (contractor) => request(app).get('/api/contractor/pendin
 const requestOf = (contractor, pro) => Message.findOne({ contractor: contractor._id, tradePro: pro._id, type: 'availability' }).lean();
 const offersOf  = (contractor, pro) => Message.find({ contractor: contractor._id, tradePro: pro._id, type: 'worker_offer' }).lean();
 const calendar  = async (pro) => (await TradePro.findById(pro._id).lean()).bookings ?? [];
-const setRate   = (pro, hourlyRate) => TradePro.updateOne({ _id: pro._id }, { hourlyRate });
+const setRate   = (pro, hourlyRate) => TradePro.updateOne({ _id: pro._id }, { 'trades.0.hourlyRate': hourlyRate });
 
 /** contractor asks 2 workers × 8 hours of a $50/hr pro → the pending request */
 async function directRequest({ rate = 50 } = {}) {

@@ -27,13 +27,23 @@ const tradeProSchema = new Schema(
     city:            { type: String, trim: true, default: '' },
     state:           { type: String, trim: true, default: '' },
     zip:             { type: String, trim: true, default: '' },
-    professionality: { type: String, required: true },
+    // The trades this pro offers, each with its own rate ($/hr, whole dollars).
+    // The first is the main trade. Read it through utils/tradeList.js.
+    trades: {
+      type: [new Schema({
+        name:       { type: String, required: true, trim: true },
+        hourlyRate: { type: Schema.Types.Int32, required: true },
+      }, { _id: false })],
+      default: undefined,
+    },
+    // OLD single trade + rate — replaced by `trades`. Kept only so accounts not
+    // migrated yet still load (scripts/migrateTradeList.js moves and removes them).
+    professionality: { type: String },
     // How the pro works — optional, chosen at registration
     employmentType:  { type: String, enum: [...EMPLOYMENT_TYPES, null], default: null },
 
-    // $/hr in whole dollars. 0 = no rate set (the pro cannot be booked until
-    // they set one). Required at sign-up; see utils/hourlyRate.js.
-    hourlyRate:   { type: Schema.Types.Int32, default: 0 },
+    // OLD — see `trades` above.
+    hourlyRate:   { type: Schema.Types.Int32 },
 
     photo:        { type: String, default: null }, // Cloudinary URL
     licenseDoc:   { type: String, default: null }, // Cloudinary URL
@@ -64,6 +74,9 @@ const tradeProSchema = new Schema(
       contractorId: { type: Schema.Types.ObjectId, ref: 'Contractor', default: null }, // set for direct-search bookings (no site)
       siteName:     { type: String, default: '' },
       siteAddress:  { type: String, default: '' },
+      // Which of the pro's trades this booking is for. A pro with several trades
+      // can be booked for different trades on the same day / project.
+      tradeName:    { type: String, default: null },
       booking_date: { type: String, default: null }, // primary date YYYY-MM-DD — used for availability search
       dates:        [{ type: String }],              // YYYY-MM-DD for every working day in range
       status:       { type: String, enum: ['order', 'booked'], default: 'booked' },
@@ -120,7 +133,7 @@ const tradeProSchema = new Schema(
 );
 
 tradeProSchema.index({ location: '2dsphere' });
-tradeProSchema.index({ professionality: 1 });
+tradeProSchema.index({ 'trades.name': 1 });
 
 tradeProSchema.pre('save', async function (next) {
   if (!this.isModified('password')) return next();

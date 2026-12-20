@@ -295,7 +295,7 @@ describe('N3 — an extra payment is never taken twice', () => {
   it('the amount changed before the popup was paid → the old payment is cancelled, a new one is made', async () => {
     const pending = await hours(8);
     const first = await approve(pending);
-    await TradePro.findByIdAndUpdate(pro._id, { hourlyRate: 60 });   // $400 → $480
+    await TradePro.findByIdAndUpdate(pro._id, { 'trades.0.hourlyRate': 60 });   // $400 → $480
 
     const second = await approve(pending);
 
@@ -310,7 +310,7 @@ describe('N3 — an extra payment is never taken twice', () => {
     const pending = await hours(8);
     const first = await approve(pending);
     stripe.pay(first.body.piId);                     // paid $400
-    await TradePro.findByIdAndUpdate(pro._id, { hourlyRate: 60 });   // now $480 is due
+    await TradePro.findByIdAndUpdate(pro._id, { 'trades.0.hourlyRate': 60 });   // now $480 is due
 
     const second = await approve(pending);
 
@@ -411,7 +411,7 @@ describe('N4 — nothing is approved until the deposit is really charged', () =>
 
 // ─────────────────────────────────────────────────────────────────────────────
 describe('N5 — an extra amount under the card minimum ($0.50)', () => {
-  beforeEach(() => TradePro.findByIdAndUpdate(pro._id, { hourlyRate: 40 }));
+  beforeEach(() => TradePro.findByIdAndUpdate(pro._id, { 'trades.0.hourlyRate': 40 }));
 
   it('8.01h × $40 against a $320 deposit ($0.40 extra) can be approved — the $0.40 is not billed', async () => {
     await deposit(320);
@@ -477,7 +477,7 @@ describe('N7 — the amount approved is the amount the contractor saw', () => {
     await deposit(400);
     await savedCard();
     const pending = await hours(8);                  // page shows $400
-    await TradePro.findByIdAndUpdate(pro._id, { hourlyRate: 60 });
+    await TradePro.findByIdAndUpdate(pro._id, { 'trades.0.hourlyRate': 60 });
 
     const res = await approve(pending, { expectedSum: 400 });
 
@@ -494,7 +494,7 @@ describe('N7 — the amount approved is the amount the contractor saw', () => {
     await deposit(400);
     await savedCard();
     const pending = await hours(8);
-    await TradePro.findByIdAndUpdate(pro._id, { hourlyRate: 60 });
+    await TradePro.findByIdAndUpdate(pro._id, { 'trades.0.hourlyRate': 60 });
 
     const res = await approve(pending, { expectedSum: 480 });
 
@@ -511,7 +511,7 @@ describe('N7 — the amount approved is the amount the contractor saw', () => {
   it('a lower total is not approved silently either', async () => {
     await deposit(400);
     const pending = await hours(8);
-    await TradePro.findByIdAndUpdate(pro._id, { hourlyRate: 45 });
+    await TradePro.findByIdAndUpdate(pro._id, { 'trades.0.hourlyRate': 45 });
 
     const res = await approve(pending, { expectedSum: 400 });
 
@@ -521,7 +521,7 @@ describe('N7 — the amount approved is the amount the contractor saw', () => {
 
   it('rejecting never depends on the amount', async () => {
     const pending = await hours(8);
-    await TradePro.findByIdAndUpdate(pro._id, { hourlyRate: 60 });
+    await TradePro.findByIdAndUpdate(pro._id, { 'trades.0.hourlyRate': 60 });
     const res = await request(app).patch(`/api/contractor/payment-approvals/${pending._id}`).set(asContractor(contractor))
       .send({ status: 'rejected', expectedSum: 400 });
     expect(res.status).toBe(200);

@@ -80,12 +80,18 @@ describe('rejected hours can be sent again for the same team', () => {
   const notices  = (pro) => request(app).get('/api/trade/payment-approved').set(asTrade(pro));
   const reject   = (c, id) => request(app).patch(`/api/contractor/payment-approvals/${id}`).set(asContractor(c)).send({ status: 'rejected' });
   const snapshot = (msg) => JSON.parse(msg.text);
+  // Hours can only be sent for a confirmed booking (fix T8) — the job is booked first
+  const bookJob  = (c, pro, site, workersOffered) => Message.create({
+    tradePro: pro._id, site: site?._id ?? null, contractor: c._id, requestedDate: DATE,
+    type: 'worker_offer', status: 'approved', senderType: 'trade', workersOffered,
+  });
 
   it('project job: the rejected notice carries the workers, and the new order keeps them', async () => {
     const c    = await createContractor();
     const pro  = await createTradePro({ hourlyRate: 50 });
     const site = await createSite(c, { tradesNeeded: [{ name: 'Painter', budgetType: 'amount', maxAmount: 2000, totalHours: 8, workers_no: 3 }] });
 
+    await bookJob(c, pro, site, 3);
     const first = await submit(pro, { siteId: site._id, date: DATE, totalSeconds: 9 * 3600, workers_no: 3 });
     expect(first.status).toBe(201);
     await reject(c, first.body.workLog._id).expect(200);
@@ -106,6 +112,7 @@ describe('rejected hours can be sent again for the same team', () => {
     const c   = await createContractor();
     const pro = await createTradePro({ hourlyRate: 40 });
 
+    await bookJob(c, pro, null, 2);
     const first = await submit(pro, { contractorId: c._id, date: DATE, totalSeconds: 5 * 3600, workers_no: 2 });
     expect(first.status).toBe(201);
     await reject(c, first.body.workLog._id).expect(200);
@@ -128,6 +135,7 @@ describe('rejected hours can be sent again for the same team', () => {
     const pro  = await createTradePro();
     const site = await createSite(c);
 
+    await bookJob(c, pro, site, 4);
     await submit(pro, { siteId: site._id, date: DATE, totalSeconds: 3600, workers_no: 4 }).expect(201);
     const res = await notices(pro);
     expect(res.body.pending).toHaveLength(1);
