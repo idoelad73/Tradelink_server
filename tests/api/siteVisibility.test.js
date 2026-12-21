@@ -80,11 +80,13 @@ describe('applying does not reveal the project', () => {
     expect(leaks(res.body)).toBe(false);
   });
 
-  it('a reschedule request for a project you are not on echoes no name', async () => {
+  // (QA 2026-12-21, R12: such a request is refused now — it used to be sent, echoing no name)
+  it('a reschedule request for a project you are not on is refused and echoes no name', async () => {
     const { tp, site } = await setup();
     const res = await request(app).post('/api/trade/reschedule').set(asTrade(tp))
-      .send({ siteId: String(site._id), newDate: '2026-12-09' }).expect(200);
-    expect(res.body.siteName).toBe(LABEL);
+      .send({ siteId: String(site._id), newDate: '2026-12-09' }).expect(409);
+    expect(res.body.code).toBe('not_booked');
+    expect(leaks(res.body)).toBe(false);
   });
 
   it('submitting hours yourself does not unlock it', async () => {

@@ -81,3 +81,12 @@ export const passwordResetLimiter = rateLimit({
   limit:    5,
   message:  { success: false, message: 'Too many password-reset requests — please try again later.' },
 });
+
+// The public trade search (Contractors Area page, no sign-in): open to anyone,
+// so it is capped per visitor.
+export const publicSearchLimiter = rateLimit({
+  ...base,
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  limit:    60,
+  message:  { success: false, code: 'too_many_searches', message: 'Too many searches — please try again in a few minutes.' },
+});

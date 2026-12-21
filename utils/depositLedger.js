@@ -1,5 +1,7 @@
 import Message from '../models/Message.js';
 import WorkHoursOrder from '../models/WorkHoursOrder.js';
+import TradePro from '../models/TradePro.js';
+import { jobDays } from './jobDays.js';
 
 /**
  * Deposit ledger — who owns which part of a card hold.
@@ -88,6 +90,20 @@ export async function findDepositFor({ tradeId, siteId, contractorId, date, trad
 
   if (own.length) {
     const live = own.filter((m) => !['expired', 'released'].includes(m.depositStatus));
+    // A Quick Search booking (no project): the same pro can be booked for the
+    // same trade on two days — two jobs, two deposits. Only the deposit of
+    // this job's own day(s) pays for it. (It used to fall back to ANY live
+    // deposit of the trade: day 2, with no deposit, was paid from day 1's —
+    // and day 1 was then charged in full again.) A deposit saved without a
+    // day (older data) still counts.
+    if (!siteId && date) {
+      const pro  = await TradePro.findById(tradeId).select('bookings').lean();
+      const days = jobDays(pro, { contractorId, date, tradeName });
+      const mine = own.filter((m) => !m.requestedDate || days.includes(m.requestedDate));
+      if (!mine.length) return null;
+      const record = mine.find((m) => m.requestedDate === date) || mine.find((m) => live.includes(m)) || mine[0];
+      return { record, shared: false };
+    }
     const record = (date && own.find((m) => m.requestedDate === date)) || live[0] || own[0];
     return { record, shared: false };
   }

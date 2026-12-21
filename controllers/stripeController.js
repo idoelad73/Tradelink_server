@@ -36,6 +36,16 @@ export async function createDepositIntent(req, res, next) {
       return res.status(400).json({ message: 'siteId or messageId, and a valid amount are required' });
     }
 
+    // Any id was accepted — another contractor's booking, a request not yet
+    // confirmed, another contractor's project: a Stripe payment was created
+    // for it (the confirm step then refused it).
+    const mine = isDirect
+      ? await Message.exists({ _id: messageId, contractor: req.userId, type: { $in: BOOKING_TYPES }, status: 'approved' })
+      : await Message.exists({ site: siteId, contractor: req.userId, type: { $in: BOOKING_TYPES }, status: 'approved' });
+    if (!mine) {
+      return res.status(404).json({ code: 'booking_not_found', message: 'No confirmed booking was found for this deposit.' });
+    }
+
     const contractor = await Contractor.findById(req.userId)
       .select('email companyName stripeCustomerId').lean();
 

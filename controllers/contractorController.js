@@ -74,7 +74,7 @@ import { contractorDepositHeldEmail, tradeDepositHeldEmail } from '../email_temp
 import { verifyCanReceiveTransfers } from '../utils/payoutReadiness.js';
 import { validHourlyRate, NO_RATE_MESSAGE } from '../utils/hourlyRate.js';
 import { bookedTradesByDay, dayOpenForTrade } from '../utils/bookedTrade.js';
-import { approvedOrderForJob, otherRequestBeingApproved, tradeOfHoursRequest } from '../utils/workLogJob.js';
+import { approvedOrderForJob, otherRequestBeingApproved, tradeOfHoursRequest, minimumHoursFor } from '../utils/workLogJob.js';
 import { proTrades, primaryTrade, tradesLabel, rateFor, bookedTradeName, offersTradeFilter, rateForTradeExpr, withTrades, bookingPro } from '../utils/tradeList.js';
 import { bookingStep, rateChange } from '../utils/bookingFlow.js';
 import { validJobHours, findTradeWithoutHours, HOURS_REQUIRED_MESSAGE, NO_HOURS_MESSAGE } from '../utils/jobHours.js';
@@ -500,6 +500,7 @@ export async function getWorkersLeft(req, res, next) {
 
 // POST /api/contractor/trade-pros/:tradeId/ask-availability
 // Sends an availability-request email to the trade professional
+export const UNANSWERED_REQUEST_MS = 24 * 60 * 60 * 1000;
 export async function askAvailability(req, res, next) {
   try {
     const { date, siteName, siteAddress = '', lang = 'en', siteId,
@@ -510,6 +511,9 @@ export async function askAvailability(req, res, next) {
     const totalHours     = (!siteId && rawHours) ? parseFloat(rawHours) : null;
     console.log(`[askAvailability] date=${date} siteId=${siteId||'(direct)'} workersOffered=${workersOffered} totalHours=${totalHours}`);
     if (!date) return res.status(400).json({ message: 'date is required' });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date)) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) {
+      return res.status(400).json({ code: 'date_invalid', message: 'The date of this request is not valid.' });
+    }
 
     // Direct (no-project) request: the hours come from the contractor here and
     // nowhere else. Without them the deposit can never be calculated.
@@ -588,6 +592,14 @@ export async function askAvailability(req, res, next) {
       // a second click, or the same search run again, asked the same pro for
       // the same trade and day twice — two bookings and two deposits for one
       // job. A request that was rejected or cancelled can be sent again.
+      // A request the pro has not answered for a day is closed here, so the
+      // contractor can ask again (nothing else could ever close it, and it
+      // blocked that pro, day and trade for good).
+      await Message.updateMany({
+        tradePro: req.params.tradeId, contractor: req.userId, site: null, requestedDate: date,
+        type: 'availability', status: 'pending', createdAt: { $lt: new Date(Date.now() - UNANSWERED_REQUEST_MS) },
+        tradeName: { $in: [exactCaseInsensitive(askedTrade || ''), null, ''] },
+      }, { $set: { status: 'rejected' } });
       const existing = await Message.findOne({
         tradePro:      req.params.tradeId,
         contractor:    req.userId,
@@ -1088,6 +1100,27 @@ export async function approveReschedule(req, res, next) {
       );
     }
 
+    // 2b. …and the booking itself and its deposit move with it. Only the
+    //     calendar entry used to move: the booking and the deposit record kept
+    //     the OLD day, so hours were accepted (and could be paid) for both
+    //     days, and on the new day the pro was told "no deposit held".
+    const oldDays = oldBooking
+      ? (oldBooking.dates?.length ? oldBooking.dates : [oldBooking.booking_date]).filter((d) => d && d !== newDate)
+      : [];
+    if (oldDays.length) {
+      await Message.updateMany(
+        {
+          tradePro: msg.tradePro._id, site: siteId, contractor: req.userId, requestedDate: { $in: oldDays },
+          tradeName: { $in: [exactCaseInsensitive(movedTrade || ''), null, ''] },
+          $or: [
+            { type: { $in: BOOKING_TYPES }, status: 'approved' },
+            { type: 'payment', status: 'deposited' },
+          ],
+        },
+        { $set: { requestedDate: newDate } },
+      );
+    }
+
     // 3. Mark message as approved
     msg.status = 'approved';
     await msg.save();
@@ -1516,12 +1549,23 @@ export async function getPendingDeposits(req, res, next) {
       .populate('site', 'name tradesNeeded')
       .lean();
 
+    // A Quick Search booking whose day has passed (more than a day ago, so
+    // that no time zone is cut short) is not asked for a deposit any more —
+    // its hours, if any, are simply charged when they are approved. Nor is a
+    // job whose hours were already approved and paid. (Both used to stay in
+    // the list for ever — and the popup opens for what is in this list.)
+    const longAgo = new Date(Date.now() - 36 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
     const groups = new Map();
     for (const msg of messages) {
       const siteId = msg.site?._id ? String(msg.site._id) : null;
       const key     = siteId ?? `direct:${msg._id}`;
 
       const trade     = bookedTradeName(msg.tradePro, msg.tradeName);
+      if (!siteId && msg.requestedDate && msg.requestedDate < longAgo) continue;
+      if (msg.requestedDate && await approvedOrderForJob({
+        proId: msg.tradePro?._id ?? msg.tradePro, siteId, contractorId: req.userId, date: msg.requestedDate, trade: trade || null,
+      })) continue;
       const tradeSlot = msg.site?.tradesNeeded?.find(
         (t) => t.name?.toLowerCase() === trade.toLowerCase()
       );
@@ -1755,14 +1799,59 @@ export async function getTradeProProfile(req, res, next) {
 //   — the free Quick Search for a contractor with NO project yet: searched
 //     around the contractor's own registered address instead of a project
 // Uses MongoDB $geoNear to find nearby trade professionals of the requested type
+// "Marcus Reed" → "Marcus R." — what a visitor who is not signed in sees
+export const publicName = (fullName) => {
+  const parts = String(fullName ?? '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return 'Trade pro';
+  const last = parts[parts.length - 1];
+  // a last initial only when it is a letter ("Test account 3" → "Test")
+  return parts.length > 1 && /^\p{L}/u.test(last) ? `${parts[0]} ${last[0].toUpperCase()}.` : parts[0];
+};
+
+// ── What a visitor (nobody signed in) may learn about WHERE a trade pro is ──
+// The public search is open to anyone, with any position they choose. It used
+// to measure from the pro's exact stored position and answer to the metre:
+// three searches from three points gave a pro's home to within a metre, and a
+// tiny radius asked "is the pro inside this circle?" directly.
+//
+// For a visitor every pro is therefore treated as standing at the centre of a
+// coarse grid square (about 5 km): the radius filter, the distance and the
+// "nearest" hint are all measured from there. However many searches are made,
+// from wherever, the square is all that can be learned. On top of that the
+// distance is shown in whole miles / kilometres and the radius is kept
+// between 5 and 500 miles.
+export const PUBLIC_GRID_DEG   = 0.05;                // ≈ 5.5 km north–south
+export const PUBLIC_MIN_METERS = 5 * 1609.344;        // 5 mi — the smallest radius of the search bar
+export const PUBLIC_MAX_METERS = 500 * 1609.344;
+const coarse = (expr) => ({ $multiply: [{ $round: [{ $divide: [expr, PUBLIC_GRID_DEG] }, 0] }, PUBLIC_GRID_DEG] });
+// Whole miles / kilometres, never less than 1 (and for "nearest", rounded UP,
+// so that widening the search to it does find that pro)
+const publicDistance = (meters, unit, up = false) => {
+  const one = unit === 'km' ? 1000 : 1609.344;
+  return Math.round(Math.max(1, (up ? Math.ceil : Math.round)(meters / one)) * one);
+};
+
+// POST /api/public/find-trades  { trade, distance, unit, maxRate?, minRating?, lat?, lng? }
+// The same search for a VISITOR (the Contractors Area page, before sign-up):
+// around the position their browser shared (lat/lng) — or, without one, pros
+// from all areas — answered with a preview of each pro only.
+export function findTradesPublic(req, res, next) {
+  req.publicSearch = true;
+  req.params = { ...req.params, id: undefined };
+  return findTrades(req, res, next);
+}
+
 export async function findTrades(req, res, next) {
-  console.log(`[findTrades] HIT  siteId=${req.params.id ?? '(none — free search)'}  query=${JSON.stringify(req.query)}`);
+  // A visitor's search (public) arrives in the request body — their position is
+  // not put in the address; everyone else's in the query string, as before.
+  const q = req.publicSearch ? (req.body ?? {}) : req.query;
+  console.log(`[findTrades] HIT  siteId=${req.params.id ?? (req.publicSearch ? '(visitor)' : '(none — free search)')}  trade=${JSON.stringify(q.trade)}`);
   try {
-    const { distance, unit = 'mi', maxRate, minRating } = req.query;
-    if (!req.query.trade) return res.status(400).json({ message: 'trade query param is required' });
+    const { distance, unit = 'mi', maxRate, minRating } = q;
+    if (!q.trade) return res.status(400).json({ message: 'trade query param is required' });
     // An ordinary trade name only. "$" (or an array) went into the search
     // expression as it was and the server answered 500.
-    const trade = cleanSearchedTrade(req.query.trade);
+    const trade = cleanSearchedTrade(q.trade);
     if (!trade) return res.status(400).json({ code: 'trade_invalid', message: 'This is not a valid trade name.' });
     // Empty distance → 25 (it used to find nobody); not a number → a clear 400
     const radius = searchRadius(distance, unit);
@@ -1772,7 +1861,19 @@ export async function findTrades(req, res, next) {
     // No project: search around the contractor's own address
     let site;
     let approximateLocation = false;
-    if (!req.params.id) {
+    // A visitor's search with no position: pros from ALL areas (no radius)
+    let anywhere = false;
+    if (req.publicSearch) {
+      // A visitor (not signed in) on the Contractors Area page: around the
+      // position their browser shared — or, without one, everywhere
+      const lat = Number(q.lat), lng = Number(q.lng);
+      const given = q.lat != null && q.lng != null && q.lat !== '' && q.lng !== '';
+      if (given && !(Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180)) {
+        return res.status(400).json({ code: 'position_invalid', message: 'This is not a valid position.' });
+      }
+      anywhere = !given;
+      site = { name: 'visitor', address: '', tradesNeeded: [], location: { coordinates: given ? [lng, lat] : [0, 0] } };
+    } else if (!req.params.id) {
       const me = await Contractor.findById(req.userId).select('companyName address').lean();
       const located = me?.address ? await locateAddress(me.address) : { coords: null, approximate: false, unavailable: false };
       // The location service did not answer: that is not a bad address (it
@@ -1817,7 +1918,10 @@ export async function findTrades(req, res, next) {
       });
     }
 
-    const { meters } = radius;
+    // ("everywhere" = a radius larger than the Earth)
+    const meters = anywhere ? 1e9
+      : req.publicSearch ? Math.min(PUBLIC_MAX_METERS, Math.max(PUBLIC_MIN_METERS, radius.meters))
+      : radius.meters;
 
     const radiusKm = (meters / 1000).toFixed(1);
     const radiusMi = (meters / 1609.344).toFixed(1);
@@ -1834,12 +1938,17 @@ export async function findTrades(req, res, next) {
 
     // Haversine distance (meters) computed purely from stored coordinates.
     // Uses no geo index — works regardless of BSON type or index state.
+    // A visitor's search measures from the centre of the pro's grid square,
+    // never from the pro's own position (see PUBLIC_GRID_DEG above).
+    const stored = (i) => ({ $arrayElemAt: ['$location.coordinates', i] });
+    const proLat = req.publicSearch ? coarse(stored(1)) : stored(1);
+    const proLng = req.publicSearch ? coarse(stored(0)) : stored(0);
     const haversineExpr = {
       $let: {
         vars: {
-          dLat: { $degreesToRadians: { $subtract: [lat, { $arrayElemAt: ['$location.coordinates', 1] }] } },
-          dLng: { $degreesToRadians: { $subtract: [lng, { $arrayElemAt: ['$location.coordinates', 0] }] } },
-          lat1: { $degreesToRadians: { $arrayElemAt: ['$location.coordinates', 1] } },
+          dLat: { $degreesToRadians: { $subtract: [lat, proLat] } },
+          dLng: { $degreesToRadians: { $subtract: [lng, proLng] } },
+          lat1: { $degreesToRadians: proLat },
           lat2: { $degreesToRadians: lat },
         },
         in: {
@@ -1977,7 +2086,7 @@ export async function findTrades(req, res, next) {
 
     // The hourly "anyone new for my last search?" check (client: SearchWatcher)
     // only needs to know WHO matches now — not their profiles.
-    if (req.query.watch) {
+    if (q.watch && !req.publicSearch) {
       return res.json({ ...(approximateLocation && { approximateLocation: true }), ids: results.map((p) => String(p._id)), total: results.length });
     }
 
@@ -1997,7 +2106,30 @@ export async function findTrades(req, res, next) {
         { $limit: 1 },
         { $project: { distance: 1 } },
       ]);
-      if (closest) nearest = { distanceMeters: Math.round(closest.distance) };
+      if (closest) {
+        nearest = { distanceMeters: req.publicSearch ? publicDistance(closest.distance, radius.unit, true) : Math.round(closest.distance) };
+      }
+    }
+
+    // A visitor sees a preview only: first name + last initial, photo, the
+    // searched trade and its rate, the rating and how far — never the id,
+    // address, phone, calendar or bookings.
+    if (req.publicSearch) {
+      const preview = results
+        .sort((a, b) => (b.avgGrade ?? 0) - (a.avgGrade ?? 0))
+        .slice(0, 20)
+        .map((p) => ({
+          displayName:     publicName(p.fullName),
+          photo:           p.photo ?? null,
+          professionality: p.professionality,
+          hourlyRate:      p.hourlyRate ?? null,
+          employmentType:  p.employmentType ?? null,
+          avgGrade:        p.avgGrade ?? null,
+          gradeCount:      p.gradeCount ?? 0,
+          // no position given → no distance to show
+          distanceMeters:  anywhere ? null : publicDistance(p.distance, radius.unit),
+        }));
+      return res.json({ results: preview, total: results.length, nearest, anywhere });
     }
 
     // Strip location from response (internal use only)
@@ -2214,8 +2346,11 @@ export async function getPaymentApprovals(req, res, next) {
       const siteEntry = professionality
         ? m.site?.tradesNeeded?.find(t => t.name?.toLowerCase() === professionality.toLowerCase())
         : null;
-      const minHours    = (siteEntry?.budgetType === 'hours' && siteEntry?.totalHours > 0)
-        ? siteEntry.totalHours : 0;
+      // (a job of several days: the minimum counts once for the job — utils/workLogJob.js)
+      const minHours    = await minimumHoursFor({
+        proId: m.tradePro?._id ?? m.tradePro, siteId: m.site?._id ?? m.site ?? null, date: m.requestedDate, trade: professionality,
+        minHours: (siteEntry?.budgetType === 'hours' && siteEntry?.totalHours > 0) ? siteEntry.totalHours : 0,
+      });
       // Use what the trade pro submitted in their work log (snap.workers_no), NOT the site's
       // remaining slots (siteEntry.workers_no) which drops to 0 after everyone is approved.
       const effectiveWorkers = workersNo;  // snap.workers_no ?? 1
@@ -2393,8 +2528,12 @@ async function settlePaymentRequest({ orderId, userId, status, body }) {
   const siteEntry = professionality
     ? pendingMsg.site?.tradesNeeded?.find(t => t.name?.toLowerCase() === professionality.toLowerCase())
     : null;
-  const minHours    = (siteEntry?.budgetType === 'hours' && siteEntry?.totalHours > 0)
-    ? siteEntry.totalHours : 0;
+  // (a job of several days: the minimum counts once for the job — utils/workLogJob.js)
+  const minHours    = await minimumHoursFor({
+    proId: pendingMsg.tradePro._id ?? pendingMsg.tradePro, siteId: pendingMsg.site?._id ?? pendingMsg.site ?? null,
+    date: pendingMsg.requestedDate, trade: professionality,
+    minHours: (siteEntry?.budgetType === 'hours' && siteEntry?.totalHours > 0) ? siteEntry.totalHours : 0,
+  });
   // Use snap.workers_no (submitted in work log) — NOT siteEntry.workers_no (remaining slots)
   const effectiveWorkers = snap.workers_no ?? 1;
   const effective        = minHours > 0 ? Math.max(actual, minHours) : actual;

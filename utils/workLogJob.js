@@ -6,6 +6,40 @@ import { BOOKING_TYPES } from './depositLedger.js';
 import { tradeOfUntagged } from './bookedTrade.js';
 import { bookedTradeName } from './tradeList.js';
 import { exactCaseInsensitive } from './escapeRegex.js';
+import { jobDays } from './jobDays.js';
+
+/**
+ * The minimum of hours to bill for ONE hours request.
+ *
+ * A project trade can carry a minimum (its job hours): the contractor pays at
+ * least that much for the job. It used to be applied to every request — a job
+ * that runs two days was billed the whole job twice (16 job hours, 8 worked
+ * each day → 16 + 16 billed). Now, for a job of several days:
+ *   • every day but the last is billed as worked;
+ *   • the last day is topped up to what is still missing from the minimum.
+ * A one-day job is unchanged.
+ */
+export async function minimumHoursFor({ proId, siteId = null, date, trade = null, minHours = 0 }) {
+  if (!(minHours > 0) || !siteId || !date) return minHours > 0 ? minHours : 0;
+  const pro  = await TradePro.findById(proId).select('bookings').lean();
+  const days = jobDays(pro, { siteId, date, tradeName: trade });
+  if (days.length < 2) return minHours;
+  if (date !== days[days.length - 1]) return 0;
+  const earlier = await WorkHoursOrder.find({
+    trade_id: proId, site_id: siteId, status: 'approved', date: { $in: days.filter((d) => d !== date) },
+  }).select('actual_hours trade_professionality').lean();
+  const same = (o) => !trade || !o.trade_professionality || String(o.trade_professionality).toLowerCase() === String(trade).toLowerCase();
+  const done = earlier.filter(same).reduce((sum, o) => sum + (Number(o.actual_hours) || 0), 0);
+  // …and the hours of the other days still waiting for approval, so that the
+  // order in which the contractor approves the days does not change the bill
+  const waiting = await Message.find({
+    tradePro: proId, site: siteId, type: 'payment', status: 'pending', requestedDate: { $in: days.filter((d) => d !== date) },
+  }).select('text tradeName').lean();
+  const asked = waiting
+    .filter((m) => !trade || !m.tradeName || String(m.tradeName).toLowerCase() === String(trade).toLowerCase())
+    .reduce((sum, m) => { try { return sum + (Number(JSON.parse(m.text || '{}').actual_hours) || 0); } catch { return sum; } }, 0);
+  return Math.max(0, minHours - done - asked);
+}
 
 /**
  * One JOB = one trade pro + one project (or, for a Quick Search booking, one
@@ -119,7 +153,7 @@ export async function otherRequestBeingApproved({ requestId, proId, siteId = nul
     type:          'payment',
     status:        'pending',
     processingAt:  { $gt: new Date(Date.now() - APPROVAL_LOCK_MS) },
-    ...(trade && { tradeName: { $in: [String(trade), null, ''] } }),
+    ...(trade && { tradeName: { $in: [exactCaseInsensitive(String(trade)), null, ''] } }),
   }, { projection: { _id: 1 } });
   return !!other;
 }
@@ -177,6 +211,7 @@ const yesterday = () => new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
  *   • a request / offer still waiting for an answer.
  * → [{ tradeName, date }] (one per trade, the earliest date)
  */
+export const STALE_REQUEST_MS = 30 * 24 * 60 * 60 * 1000;
 export async function openWorkInTrades(proId, tradeNames) {
   const wanted = new Map(tradeNames.filter(Boolean).map((n) => [lc(n), n]));
   if (!wanted.size) return [];
@@ -186,7 +221,10 @@ export async function openWorkInTrades(proId, tradeNames) {
     tradePro:  proId,
     tradeName: { $in: names },
     $or: [
-      { type: 'payment', status: 'pending' },
+      // hours waiting for the contractor — but not for ever: a request the
+      // contractor has not answered for 30 days no longer keeps the trade
+      // locked (it is still paid, at the rate saved with it, if approved later)
+      { type: 'payment', status: 'pending', createdAt: { $gte: new Date(Date.now() - STALE_REQUEST_MS) } },
       { type: { $in: BOOKING_TYPES }, status: 'approved', requestedDate: { $gte: yesterday() } },
       { type: { $in: ['availability', 'worker_offer'] }, status: 'pending', requestedDate: { $gte: yesterday() } },
     ],
@@ -204,6 +242,16 @@ export async function openWorkInTrades(proId, tradeNames) {
       if (paid) continue;
     }
     open.set(key, { tradeName: wanted.get(key) ?? m.tradeName, date: m.requestedDate ?? null });
+  }
+  // A job of several days whose FIRST day has passed is still running: its
+  // booking carries the first day only, so the trade could be taken off the
+  // list — and the hours of the later days then had no rate.
+  const pro = await TradePro.findById(proId).select('bookings').lean();
+  for (const b of pro?.bookings ?? []) {
+    const key = lc(b.tradeName);
+    if (b.status !== 'booked' || !wanted.has(key) || open.has(key)) continue;
+    const coming = (b.dates?.length ? b.dates : [b.booking_date]).filter((d) => d && d >= yesterday()).sort();
+    if (coming.length) open.set(key, { tradeName: wanted.get(key), date: coming[0] });
   }
   return [...open.values()];
 }

@@ -1,3 +1,5 @@
+import { findTradesPublic, publicName } from '../controllers/contractorController.js';
+import { publicSearchLimiter } from '../middleware/rateLimit.js';
 import { Router } from 'express';
 import Site, { findDuplicateTradeName } from '../models/Site.js';
 import TradePro     from '../models/TradePro.js';
@@ -45,6 +47,10 @@ router.get('/address/autocomplete', async (req, res) => {
   }
 });
 
+// Public — the trade search of the Contractors Area page, for a visitor who has
+// not signed up yet: around their position (or all areas), a preview of each pro only
+router.post('/public/find-trades', publicSearchLimiter, findTradesPublic);
+
 // Public — returns all distinct trade types (professionality values) from trade_pros
 router.get('/trade-types', async (_req, res, next) => {
   try {
@@ -78,17 +84,23 @@ const publicLimit = (q) => {
 };
 
 // Public — returns trade professionals for the contractor showcase (?limit=N)
+// Anyone can call this, so it gives a PREVIEW only: "Marcus R.", photo, trades,
+// rates and rating. It used to give the full name, the street address and the
+// database id of every trade pro — and the photo tied each row to the masked
+// card of the public search. At most 50 rows (it used to be all of them).
 // ?featured=1 → only complete profiles (photo set), most-reviewed / best-rated first,
 // so bare test accounts don't end up on the public registration pages.
 router.get('/tradepros', async (req, res, next) => {
   try {
     const featured = req.query.featured === '1';
     const tradePros = await TradePro.find(featured ? { photo: { $nin: [null, ''] } } : {})
-      .select('fullName professionality photo hourlyRate address avgGrade gradeCount trades')
+      .select('fullName professionality photo hourlyRate avgGrade gradeCount trades')
       .sort(featured ? { gradeCount: -1, avgGrade: -1, createdAt: -1 } : { createdAt: -1 })
-      .limit(publicLimit(req.query.limit))
+      .limit(publicLimit(req.query.limit) || 50)
       .lean();
-    res.json({ tradePros: tradePros.map(withTrades) });
+    res.json({
+      tradePros: tradePros.map(withTrades).map(({ _id, fullName, ...rest }) => ({ ...rest, fullName: publicName(fullName) })),
+    });
   } catch (err) {
     next(err);
   }

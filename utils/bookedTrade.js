@@ -23,20 +23,45 @@ export async function bookingsOn(pro, { siteId = null, contractorId = null, date
     if (same) { if (n != null) same.workers = Math.max(same.workers ?? 0, n); }
     else found.push({ tradeName: name, workers: n });
   };
+  // An offer the contractor has NOT confirmed yet. The pro's answer already
+  // puts the day on their schedule as "booked" — that alone used to let hours
+  // through (and with the number of workers the PRO offered).
+  const scope   = siteId ? { site: siteId } : { site: null, contractor: contractorId };
+  const waiting = await Message.find({ tradePro: pro._id, type: 'worker_offer', status: 'pending', ...scope })
+    .select('tradeName requestedDate').lean();
+  const stillOffered = (b, days) => waiting.some((w) => days.includes(w.requestedDate)
+    && (!w.tradeName || !b.tradeName || lc(w.tradeName) === lc(b.tradeName)));
+
+  // An old Quick Search entry saved WITHOUT its contractor used to count for
+  // any contractor: it counts for the one whose confirmed booking is on one
+  // of its days.
+  const confirmedDays = siteId ? null : new Set((await Message.find({
+    tradePro: pro._id, type: { $in: BOOKING_TYPES }, status: 'approved', ...scope,
+  }).select('requestedDate').lean()).map((m) => m.requestedDate));
+
   for (const b of pro?.bookings ?? []) {
     if (b.status !== 'booked') continue;
     const days = b.dates?.length ? b.dates : [b.booking_date];
     if (!days.includes(date)) continue;
     const here = siteId
       ? String(b.siteId ?? '') === String(siteId)
-      : !b.siteId && (!b.contractorId || String(b.contractorId) === String(contractorId));
-    if (here) add(b.tradeName, b.workers_no);
+      : !b.siteId && (b.contractorId ? String(b.contractorId) === String(contractorId) : days.some((d) => confirmedDays.has(d)));
+    if (here && !stillOffered(b, days)) add(b.tradeName, b.workers_no);
   }
   const msgs = await Message.find({
     tradePro: pro._id, requestedDate: date, type: { $in: BOOKING_TYPES }, status: 'approved',
-    ...(siteId ? { site: siteId } : { site: null, contractor: contractorId }),
+    ...scope,
   }).select('tradeName workersOffered').sort({ createdAt: -1 }).lean();
   for (const m of msgs) add(m.tradeName, m.workersOffered);
+  // An entry saved without its trade (older data) is the SAME booking as the
+  // one that names its trade — not a second booking "for any trade" (that let
+  // hours through as a trade the pro was not booked for).
+  const named = found.filter((b) => b.tradeName);
+  if (named.length && named.length < found.length) {
+    const loose = Math.max(0, ...found.filter((b) => !b.tradeName).map((b) => b.workers ?? 0));
+    if (named.length === 1 && loose > (named[0].workers ?? 0)) named[0].workers = loose;
+    return named;
+  }
   return found;
 }
 

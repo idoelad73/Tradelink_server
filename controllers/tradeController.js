@@ -22,6 +22,8 @@ import { owedDollars } from '../utils/orderPayout.js';
 import { exactCaseInsensitive } from '../utils/escapeRegex.js';
 import { cleanTradeName, TRADE_NAME_MESSAGE } from '../utils/tradeName.js';
 import { tradeOfBooking, bookedTradesByDay, dayOpenForTrade, bookingsOn } from '../utils/bookedTrade.js';
+import { jobDays } from '../utils/jobDays.js';
+import { BOOKING_TYPES, DEPOSIT_HELD } from '../utils/depositLedger.js';
 import { withWorkLogLock, WorkLogBusyError, openWorkInTrades, tradesTakenOff, tradeInUseError, approvedOrderForJob, pendingRequestForJob } from '../utils/workLogJob.js';
 import { tradesLabel } from '../utils/tradeList.js';
 import { proTrades, tradeNames, primaryTrade, rateFor, bookedTradeName, offersTrade, parseTradeList, withTrades, offersTradeFilter, tradeEntry as proTradeEntry } from '../utils/tradeList.js';
@@ -872,6 +874,15 @@ export async function requestReschedule(req, res, next) {
       ?? site.tradesNeeded?.find((t) => offersTrade(pro, t.name)));
     const myTrade = mySlot?.name ?? primaryTrade(pro)?.name ?? '';
 
+    // Only for a job the pro is booked on. Any project id was accepted: if the
+    // contractor then approved the request, the date of that project's trade
+    // changed for a pro who was never on it.
+    const bookedHere = (pro.bookings ?? []).some((b) => b.status === 'booked' && String(b.siteId ?? '') === String(siteId)
+      && (!b.tradeName || !myTrade || b.tradeName.toLowerCase() === myTrade.toLowerCase()));
+    if (!bookedHere) {
+      return res.status(409).json({ code: 'not_booked', message: 'You are not booked on this project, so its date cannot be changed.' });
+    }
+
     // Availability check — the new date must not be a busy day, and must be
     // open for THIS trade (a day booked for the pro's other trade is fine)
     const isBusy = pro.busyDays?.includes(newDate);
@@ -920,6 +931,19 @@ export async function removeBooking(req, res, next) {
     await TradePro.findByIdAndUpdate(req.userId, {
       $pull: { bookings: { siteId: siteId, ...(thisTrade && { tradeName: { $in: [thisTrade, null, ''] } }) } },
     });
+
+    // …and the booking itself is over. Only the schedule entry used to go:
+    // the server still treated the job as confirmed — hours were accepted and
+    // the contractor was still asked for its deposit. (A booking whose deposit
+    // is already held stays as it is: that money is settled with the hours.)
+    await Message.updateMany(
+      {
+        tradePro: req.userId, site: siteId, type: { $in: BOOKING_TYPES }, status: 'approved',
+        depositStatus: { $nin: DEPOSIT_HELD },
+        ...(thisTrade && { tradeName: { $in: [thisTrade, null, ''] } }),
+      },
+      { $set: { status: 'rejected' } },
+    );
 
     // Reset the assignment of that slot (or of every slot this pro fills)
     await Site.updateOne(
@@ -1412,9 +1436,14 @@ export async function getDepositStatus(req, res, next) {
       return res.status(400).json({ message: 'date and (siteId or contractorId) are required' });
     }
 
+    // The deposit of a job that runs several days is recorded on one of its
+    // days: on the other days the pro was told "no deposit held" and could
+    // not start the clock.
+    const me   = await TradePro.findById(req.userId).select('bookings').lean();
+    const days = jobDays(me, { siteId: siteId || null, contractorId: contractorId || null, date, tradeName: tradeName ? String(tradeName) : null });
     const query = {
       tradePro:      req.userId,
-      requestedDate: date,
+      requestedDate: { $in: days.includes(date) ? days : [date] },
       type:          'payment',
       status:        'deposited',
     };
@@ -1538,6 +1567,10 @@ export async function submitWorkLog(req, res, next) {
     // take the first job of the day that has no hours yet.
     if (!loggedTrade) {
       const named = booked.map((b) => b.tradeName).filter(Boolean);
+      // one job that day: its trade. (On day 2 of a job of several days the
+      // trade was read from the NEWEST booking of the project — another job,
+      // another rate.)
+      if (named.length === 1) trade = named[0];
       if (named.length > 1) {
         for (const name of named) {
           const state = await workLogState({ proId: req.userId, siteId: siteId || null, contractorId: contractorDoc._id, date, trade: name, pro });
